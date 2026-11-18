@@ -6,17 +6,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node claude-version-guard.js",
+            "command": "node \"$CLAUDE_PROJECT_DIR/claude-version-guard.js\"",
             "timeout": 5
           },
           {
             "type": "command",
-            "command": "node claude-pre-commit-check.js",
+            "command": "node \"$CLAUDE_PROJECT_DIR/claude-pre-commit-check.js\"",
             "timeout": 3
           },
           {
             "type": "command",
-            "command": "node claude-pre-push-check.js",
+            "command": "node \"$CLAUDE_PROJECT_DIR/claude-pre-push-check.js\"",
             "timeout": 6
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node claude-memory-prefetch.js",
+            "command": "node \"$CLAUDE_PROJECT_DIR/claude-memory-prefetch.js\"",
             "timeout": 2
           }
         ]
@@ -73,7 +73,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node claude-ping-check.js"
+            "command": "node \"$CLAUDE_PROJECT_DIR/claude-ping-check.js\""
           }
         ]
       },
