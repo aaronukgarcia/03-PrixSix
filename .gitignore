@@ -88,3 +88,31 @@ serviceAccountKey*.json
 *-credentials.json
 *.p8
 firebase-debug.log
+
+# Repo clean-up 2026-11-28 (SEC-007). Git is the backup for code and papers, not media
+# (Aaron, 2026-11-28). Ignored files stay on disk. SAFE's nightly archive copies all of
+# E:\git whether a file is ignored or not. To commit one on purpose: git add -f <path>.
+*.mp4
+*.mov
+*.webm
+*.mp3
+*.wav
+*.m4a
+03.Current/docs/**/*.png
+03.Current/docs/**/*.jpg
+03.Current/docs/**/*.jpeg
+03.Current/docs/**/*.gif
+03.Current/docs/**/*.webp
+
+# Local-only notes and scripts: not yet cleared for this PUBLIC repo
+03.Current/docs/AI-Rules.ts
+03.Current/docs/email*.txt
+03.Current/docs/gemini-rca-response.md
+03.Current/docs/prix6-architecture.mmd
+03.Current/docs/question-archive-*.md
+03.Current/docs/track-map-test.html
+03.Current/docs/vestige-4x-caller-migration.md
+03.Current/scripts/add-variables-to-codejson.js
+03.Current/scripts/audit-code-json.js
+03.Current/scripts/email-restored-scores.js
+03.Current/scripts/ops-2026-09-11.ps1

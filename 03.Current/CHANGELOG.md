@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.26.4 — 2026-11-28
+
+### Repository clean-up (SEC-007). No feature or behaviour changes.
+
+- Removed 16 dead tracked files (5.4 MiB): the five one-off `code.json` checkpoint files, high-level design versions 1 to 3 (V4 stays), seven stale reports and data files, and one test screenshot. The tracked tree drops from 15.7 MiB to 10.3 MiB. All of them remain in git history.
+- `.gitignore` now keeps audio, video, `docs/` images and a short list of local-only notes and scripts out of this public repository.
+- Saved the 3 October pit lane notice script and fixed a mistyped recipient in `scripts/send-prediction-reminder.ts`.
+
 ## v3.26.3 — 2026-10-29
 
 ### SAFE-ADV-076: the six high dependency advisories in the app, patched or ruled out

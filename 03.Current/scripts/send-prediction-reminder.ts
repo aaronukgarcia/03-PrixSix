@@ -33,7 +33,7 @@ async function main() {
   console.log('   Send Prediction Reminder Email');
   console.log('═══════════════════════════════════════════════════════════\n');
 
-  const recipientEmail = 'aaron@garica.ltd';
+  const recipientEmail = 'aaron@garcia.ltd';
   const recipientName = 'Aaron';
 
   const subject = '🏎️ Your Prix Six team is ready – Season starts soon!';
