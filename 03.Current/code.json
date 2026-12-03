@@ -1,7 +1,7 @@
 {
   "module": "Prix Six Application",
   "generated": "2026-08-23",
-  "total_guids": 2296,
+  "total_guids": 2303,
   "variables": [
     {
       "name": "ADMIN_CHALLENGE_RATE_LIMITS",
@@ -26312,12 +26312,10 @@
     },
     {
       "guid": "LIB_WORKER_WINDOW-000",
-      "version": 1,
+      "version": 2,
       "logic_category": "CONFIGURATION",
-      "description": "Module-level GUID for lib/worker-window.ts (COST-PROBE-001, 2026-10-14). Answers whether the scale-to-zero WhatsApp worker (Azure Container App) is scheduled ON right now, so callers skip the probe instead of waking it. Window rule = 00:00Z three days before race day to 00:00Z two days after, derived from RaceSchedule in data.ts — MUST stay in lock-step with whatsapp-worker/scale-schedule.js (the KEDA cron rules on the container app). Verified 2026-10-14 against the deployed rules: US 10-22..10-27, Mexico 10-29..11-03, Brazil 11-05..11-10, Las Vegas 11-19..11-24, Qatar 11-26..12-01, Abu Dhabi 12-03..12-08.",
-      "dependencies": [
-        "LIB_DATA-000"
-      ],
+      "description": "Module-level GUID for lib/worker-window.ts. v02 (COST-OPEX-MIN-001 step 3, 2026-12-03, wake on demand): answers whether the scale-to-zero WhatsApp worker is UP right now from its own status doc whatsapp_status/current (status, updatedAt, heartbeatAt written by worker 2.2.9), not from the race calendar; there are no race windows any more. Callers probe the worker only when it is awake, because any request wakes a Container Apps replica (COST-PROBE-001). v01 (2026-10-14) computed race windows from RaceSchedule in lock-step with scale-schedule.js v01. Second review (D2): the health route never contacts the worker; worker-window.ts answers from Firestore alone (status doc + queue watchdog) through classifyWorkerHealth and concernLogDecision.",
+      "dependencies": [],
       "location": {
         "filePath": "app/src/lib/worker-window.ts"
       },
@@ -26328,19 +26326,17 @@
         "calls": []
       },
       "created": "2026-10-14T18:00:00Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T11:00:46.126Z"
     },
     {
       "guid": "LIB_WORKER_WINDOW-001",
-      "version": 1,
+      "version": 2,
       "logic_category": "TRANSFORMATION",
-      "description": "buildWorkerWindows(daysBefore=3, daysAfter=2): pure; one {name,start,end} per race from RaceSchedule, sorted by start; unparseable raceTime rows are skipped (never throw inside a health route).",
-      "dependencies": [
-        "LIB_DATA-000"
-      ],
+      "description": "safeStatusDate(input): GR#16/GGR29 safe coercion of a Firestore date field (Timestamp {seconds|_seconds} or toDate(), Date, ISO string, epoch number) to Date or null, never an Invalid Date. Replaces v01 buildWorkerWindows.",
+      "dependencies": [],
       "location": {
         "filePath": "app/src/lib/worker-window.ts",
-        "functionName": "buildWorkerWindows"
+        "functionName": "safeStatusDate"
       },
       "callChain": {
         "calledBy": [
@@ -26349,19 +26345,19 @@
         "calls": []
       },
       "created": "2026-10-14T18:00:00Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T10:39:53.379Z"
     },
     {
       "guid": "LIB_WORKER_WINDOW-002",
-      "version": 1,
+      "version": 2,
       "logic_category": "VALIDATION",
-      "description": "getWorkerWindow(now=new Date()): {inWindow, current, next}. inWindow:false means 'do not contact the worker' — callers must render it as scheduled-off, not as an outage.",
+      "description": "getWorkerPresence(statusDoc, now): {awake, lastStatus, lastSeen, reason}. Awake only if the last status is not 'shutdown' AND updatedAt/heartbeatAt is within AWAKE_FRESH_MS (7 min; heartbeat every 3 min). A worker killed without a graceful stop goes stale and reads as asleep, so it is not probed (and woken) forever. Pure; awake:false means 'do not contact the worker', rendered as Asleep, not an outage. Replaces v01 getWorkerWindow. Review fix: returns concern (string|null) for an asleep worker: shutdown with details.wasReady===false, a stale non-shutdown status (crash/kill/failing start), qr_received/auth_failure (QR re-pair), or a missing doc. concern:null only after a clean stop of a connected run. Second review: presence carries starting (awake in initializing/reconnecting/disconnected) and concern as {code, text}; healthy statuses ready/authenticated/keep_alive_ping; awake-but-unhealthy and restore_failed are concerns; never-connected uses details.everReady (falls back to wasReady on older docs) so a drop during the drain no longer reads as never connected (D7). Third review: a 'shutdown' with details.loggedOut is a needs-repair concern (#2); details.finalSync 'failed', or 'pending' older than FINAL_SYNC_GRACE_MS (2 min), is a sync-failed concern (#3).",
       "dependencies": [
         "LIB_WORKER_WINDOW-001"
       ],
       "location": {
         "filePath": "app/src/lib/worker-window.ts",
-        "functionName": "getWorkerWindow"
+        "functionName": "getWorkerPresence"
       },
       "callChain": {
         "calledBy": [
@@ -26372,7 +26368,71 @@
         ]
       },
       "created": "2026-10-14T18:00:00Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T11:09:37.508Z"
+    },
+    {
+      "guid": "LIB_WORKER_WINDOW-003",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "getQueueConcern(watchdogDoc): reads admin_configuration/whatsAppQueueWatchdogStatus (written every 15 min by functions/whatsAppQueueWatchdog) and returns a concern string when state is 'attention'/'error' or stalePending > 0 (messages waiting over 10 min), else null. Pure; missing/malformed doc → null (watchdog freshness is /health-check CHECK 11's job). Hostile-review fix 2026-12-03: an asleep worker is only reported fine when the queue it serves is clean. Second review: returns {code, text} (codes queue-attention / queue-stale) so the log de-dup key does not change with the watchdog's counts.",
+      "dependencies": [],
+      "location": {
+        "filePath": "app/src/lib/worker-window.ts",
+        "functionName": "getQueueConcern"
+      },
+      "callChain": {
+        "calledBy": [
+          "API_ADMIN_WHATSAPP_HEALTH-001"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-03T10:50:14.350Z",
+      "lastUpdated": "2026-12-03T11:00:46.126Z"
+    },
+    {
+      "guid": "LIB_WORKER_WINDOW-004",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "classifyWorkerHealth(presence, queueConcern): the WhatsApp health panel's answer from Firestore alone (hostile review D2, 2026-12-03). Any concern → {healthy:false, state:'attention', concernKey: sorted concern codes}; awake in a start-up status → {healthy:false, state:'starting'} (not logged, every wake passes through it); awake and connected → {healthy:true, state:'awake'}; otherwise {healthy:null, state:'asleep'} (grey). Pure. Third review: returns transient (awake && starting) and builds concernKey from CONCERN_GROUP (needs-repair and never-connected share 'cannot-connect'), so a fault that cycles through several statuses per wake keeps one key (#1).",
+      "dependencies": [
+        "LIB_WORKER_WINDOW-002",
+        "LIB_WORKER_WINDOW-003"
+      ],
+      "location": {
+        "filePath": "app/src/lib/worker-window.ts",
+        "functionName": "classifyWorkerHealth"
+      },
+      "callChain": {
+        "calledBy": [
+          "API_ADMIN_WHATSAPP_HEALTH-001"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-03T11:00:46.126Z",
+      "lastUpdated": "2026-12-03T11:09:37.508Z"
+    },
+    {
+      "guid": "LIB_WORKER_WINDOW-005",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "concernLogDecision(stored, concernKey, now): hostile review D3 (2026-12-03), stops the 30-second panel poll writing an error_logs entry every time. 'log' when the concern key is new or changed, or CONCERN_RELOG_MS (24 h) has passed since it was last logged; 'clear' when the concern has gone and a key is stored; else 'none'. The route applies it in a transaction on admin_configuration/whatsAppHealthConcern {key, loggedAt, correlationId}. Pure; malformed loggedAt (safeStatusDate) re-logs. Third review: transient=true returns 'none', so a wake in progress never clears the record and a crash loop or unpaired session logs once, not once per restart (#1). Fourth review: transient never clears or changes a recorded concern, but logs a concern seen mid-wake when nothing is recorded yet.",
+      "dependencies": [
+        "LIB_WORKER_WINDOW-001"
+      ],
+      "location": {
+        "filePath": "app/src/lib/worker-window.ts",
+        "functionName": "concernLogDecision"
+      },
+      "callChain": {
+        "calledBy": [
+          "API_ADMIN_WHATSAPP_HEALTH-001"
+        ],
+        "calls": [
+          "LIB_WORKER_WINDOW-001"
+        ]
+      },
+      "created": "2026-12-03T11:00:46.126Z",
+      "lastUpdated": "2026-12-03T11:15:18.885Z"
     },
     {
       "guid": "LIB_PLACEHOLDER_IMAGES-000",
@@ -35213,9 +35273,9 @@
     },
     {
       "guid": "WHATSAPP_WORKER_INDEX-000",
-      "version": 5,
+      "version": 6,
       "logic_category": "ORCHESTRATION",
-      "description": "WhatsApp Worker main entry point - Express server that manages Baileys WhatsApp client lifecycle, provides health/status/QR endpoints, and coordinates queue processing for outbound messages. Critical infrastructure for WhatsApp integration. WORKER_VERSION surfaced on /health (2.2.8 as of 2026-10-26: Node 22 base image + dependency security patch) — the only proof of what is deployed; verify it after every deploy.",
+      "description": "WhatsApp Worker main entry point - Express server that manages Baileys WhatsApp client lifecycle, provides health/status/QR endpoints, and coordinates queue processing for outbound messages. Critical infrastructure for WhatsApp integration. WORKER_VERSION surfaced on /health (2.2.8 as of 2026-10-26: Node 22 base image + dependency security patch) — the only proof of what is deployed; verify it after every deploy. v06 (2.2.9, 2026-12-03, COST-OPEX-MIN-001 step 3): wake on demand, no race windows; SIGTERM/SIGINT run gracefulShutdown (WHATSAPP_WORKER_INDEX-001) instead of exiting at once.",
       "dependencies": [
         "FIREBASE_CONFIG_WORKER-000",
         "WHATSAPP_CLIENT-000",
@@ -35229,13 +35289,36 @@
         "calls": []
       },
       "created": "2026-01-20T21:14:30Z",
-      "lastUpdated": "2026-10-26T20:30:00Z"
+      "lastUpdated": "2026-12-03T10:39:53.379Z"
+    },
+    {
+      "guid": "WHATSAPP_WORKER_INDEX-001",
+      "version": 1,
+      "logic_category": "ORCHESTRATION",
+      "description": "gracefulShutdown(signal) (worker 2.2.9, COST-OPEX-MIN-001 step 3): ordered stop on SIGTERM (Container Apps scale-in, now after every wake) or SIGINT. (1) queueProcessor.beginShutdown() — no new queue work; (2) waitForIdle(15 s) for the send in hand; (3) whatsappClient.shutdown() — socket closed without logout, creds flushed, final incremental auth sync, status 'shutdown'; (4) exit. A 25 s budget timer forces exit inside the 30 s termination grace. A send cut off by the budget stays PROCESSING and whatsAppQueueWatchdog reverts it to PENDING after 5 min. Review fix: whatsappClient.markStopping() runs first, before beginShutdown and the drain, so a 'close' during the drain cannot start a reconnect.",
+      "dependencies": [
+        "QUEUE_PROCESSOR-000",
+        "WHATSAPP_CLIENT-000"
+      ],
+      "location": {
+        "filePath": "whatsapp-worker/src/index.ts",
+        "functionName": "gracefulShutdown"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": [
+          "QUEUE_PROCESSOR-000",
+          "WHATSAPP_CLIENT-000"
+        ]
+      },
+      "created": "2026-12-03T10:39:53.379Z",
+      "lastUpdated": "2026-12-03T10:50:14.350Z"
     },
     {
       "guid": "WHATSAPP_CLIENT-000",
-      "version": 8,
+      "version": 9,
       "logic_category": "ORCHESTRATION",
-      "description": "Baileys (WebSocket) WhatsApp client wrapper with Azure Blob session persistence, keep-alive pings, QR generation, disconnection recovery and group message sending. v05 adds waitForStable(): the connection is only treated as send-ready once continuously OPEN for >=15s AND a real query (groupFetchAllParticipating) succeeds — fixes the cold-start false-SENT. v06 (2026-06-26) fixes the SELF-INFLICTED connectionReplaced storm: connectSocket() now tears down the old socket (removeAllListeners + end) before creating a new one, and scheduleReconnect() is single-flight (only one reconnect ever pending) so the 'close' handler and keep-alive-fail handler can't spawn overlapping sockets that replace each other every ~10s. The flap was the worker fighting its own orphaned sockets, NOT an external device. v08 (2026-09-11, COST-BLOB-001): creds.update handler calls azureStore.requestSync() (debounced incremental) instead of a full syncToBlob() per event.",
+      "description": "Baileys (WebSocket) WhatsApp client wrapper with Azure Blob session persistence, keep-alive pings, QR generation, disconnection recovery and group message sending. v05 adds waitForStable(): the connection is only treated as send-ready once continuously OPEN for >=15s AND a real query (groupFetchAllParticipating) succeeds — fixes the cold-start false-SENT. v06 (2026-06-26) fixes the SELF-INFLICTED connectionReplaced storm: connectSocket() now tears down the old socket (removeAllListeners + end) before creating a new one, and scheduleReconnect() is single-flight (only one reconnect ever pending) so the 'close' handler and keep-alive-fail handler can't spawn overlapping sockets that replace each other every ~10s. The flap was the worker fighting its own orphaned sockets, NOT an external device. v08 (2026-09-11, COST-BLOB-001): creds.update handler calls azureStore.requestSync() (debounced incremental) instead of a full syncToBlob() per event. v09 (2026-12-03, COST-OPEX-MIN-001 step 3): shutdown(reason) — stop flag blocks late reconnects, socket closed WITHOUT logout, saveCreds, azureStore.stopSync() final incremental sync, status 'shutdown'; keep-alive tick writes heartbeatAt on whatsapp_status/current for the admin health route. Review fixes: shutdown writes auth state back only for a paired session (creds.me set) whose restore succeeded, after a 1 s settle following sock.end; otherwise stopTimers() only. markStopping() (called at SIGTERM before the drain) blocks reconnects and new sockets. Status 'shutdown' details carry {reason, wasReady, paired}. Second review: initialize writes status 'restore_failed' and throws on a failed restore (never connects on a partial auth dir, D5); a loggedOut close sets loggedOut and disableUploads (D1); 'shutdown' is written before the settle and final sync with {reason, wasReady, everReady, paired, loggedOut, writeBack} (D6, D7); shutdown removes only the connection.update and messages.upsert listeners so Baileys' creds merger keeps running, and the creds.update handler starts no sync once stopped (D8); waitForStable returns false as soon as shutdown begins. Third review: the 'shutdown' status carries details.finalSync ('pending'/'skipped'), and writeShutdownSyncResult merges 'ok'/'failed' after stopSync (#3); a loggedOut close awaits clearForLogout (#6); writeHeartbeat also re-asserts status so a late 'shutdown' from an old replica is corrected within one keep-alive tick (#7). Fourth review: once stopped, logStatusChange writes only 'shutdown' and writeHeartbeat is a no-op (an in-flight keep-alive tick cannot overwrite the shutdown status); a healthy keep-alive after keep_alive_fail writes 'ready' again; finalSync is 'pending' only with an Azure store; writeShutdownSyncResult also merges loggedOut.",
       "dependencies": [
         "AZURE_STORE-000",
         "FIREBASE_CONFIG_WORKER-000"
@@ -35248,7 +35331,7 @@
         "calls": []
       },
       "created": "2026-01-20T21:14:30Z",
-      "lastUpdated": "2026-09-11T19:05:00Z"
+      "lastUpdated": "2026-12-03T11:15:18.885Z"
     },
     {
       "guid": "FIREBASE_STORE-000",
@@ -35270,9 +35353,9 @@
     },
     {
       "guid": "AZURE_STORE-000",
-      "version": 5,
+      "version": 6,
       "logic_category": "PERSISTENCE",
-      "description": "Azure Blob Storage adapter for Baileys auth state persistence (per-file blobs under baileys-auth/ in garcialtdstorage/whatsapp-session). Restores on startup, syncs on creds.update and every 5 min. v05 (2026-09-11, COST-BLOB-001): INCREMENTAL sync — SHA-256 map of blob contents (seeded on restore) skips unchanged files, blobs whose local file Baileys deleted are pruned, and requestSync() debounces creds.update bursts with a single-flight guard. v04 re-uploaded all 552 files on every tick/event: 2.1M PutBlob in 11 days (~£24/month). Expected after v05: a handful of writes per sync.",
+      "description": "Azure Blob Storage adapter for Baileys auth state persistence (per-file blobs under baileys-auth/ in garcialtdstorage/whatsapp-session). Restores on startup, syncs on creds.update and every 5 min. v05 (2026-09-11, COST-BLOB-001): INCREMENTAL sync — SHA-256 map of blob contents (seeded on restore) skips unchanged files, blobs whose local file Baileys deleted are pruned, and requestSync() debounces creds.update bursts with a single-flight guard. v04 re-uploaded all 552 files on every tick/event: 2.1M PutBlob in 11 days (~£24/month). Expected after v05: a handful of writes per sync. v06 (2026-12-03, COST-OPEX-MIN-001 hostile-review fixes): a failed restoreFromBlob sets a sticky uploadsDisabled (no upload, prune or clearBlob for the life of the process) so fresh unpaired creds from a partial restore can never overwrite the paired session in blob; stopSync waits for the in-flight sync and its queued follow-up, then one more sync; stopTimers() cancels without uploading; .json files that do not parse (Baileys writes in place, caught mid-write) are skipped, not uploaded or pruned. Second review: restoreFromBlob retries 3 times (2 s, 5 s) and returns 'restored' | 'empty' | 'failed' (restoreOnce does one pass); on 'failed' uploads stay disabled and the client refuses to connect (D5). disableUploads(reason) stops every sync and blocks every later upload, used after a WhatsApp logout so the revoked session cleared by clearBlob is not uploaded back (D1). Third review: ensureContainer runs inside each restore attempt (#5); runSync records lastSyncOk and stopSync returns whether the final sync completed (#3); clearBlob is replaced by clearForLogout(), which disables uploads, waits for a sync in flight, then clears the blob unless the restore failed (#6). Fourth review: runSync starts with lastSyncOk=false (an early return never leaves an earlier 'ok' behind) and sets it true only when no file was skipped as torn.",
       "dependencies": [],
       "location": {
         "filePath": "whatsapp-worker/src/azure-store.ts"
@@ -35282,13 +35365,13 @@
         "calls": []
       },
       "created": "2026-01-20T23:50:13Z",
-      "lastUpdated": "2026-09-11T19:05:00Z"
+      "lastUpdated": "2026-12-03T11:15:18.885Z"
     },
     {
       "guid": "QUEUE_PROCESSOR-000",
-      "version": 6,
+      "version": 7,
       "logic_category": "ORCHESTRATION",
-      "description": "Firestore queue listener that processes whatsapp_queue documents. Monitors PENDING messages, awaits whatsapp.waitForStable() before every send (v04 cold-start false-SENT fix), applies rate limiting (5-10s), retries failures up to 3 times, updates status to SENT/FAILED. v05 (2026-06-26): appends a unique trace suffix 'Bill#<n>' to EVERY outgoing message via atomic counter admin_configuration/messageCounter (seeded 98765); number assigned once per doc (messageNumber) and reused on retry. Enforced here as the single send chokepoint so no source can bypass it. v06 (2026-10-12, COST-CONTAINER-001): staleness gate — the worker now runs only inside race windows (cron scale rules) so PENDING docs older than 24h at processing time are marked FAILED ('EXPIRED ...') and never sent, preventing a backlog blast when the container wakes.",
+      "description": "Firestore queue listener that processes whatsapp_queue documents. Monitors PENDING messages, awaits whatsapp.waitForStable() before every send (v04 cold-start false-SENT fix), applies rate limiting (5-10s), retries failures up to 3 times, updates status to SENT/FAILED. v05 (2026-06-26): appends a unique trace suffix 'Bill#<n>' to EVERY outgoing message via atomic counter admin_configuration/messageCounter (seeded 98765); number assigned once per doc (messageNumber) and reused on retry. Enforced here as the single send chokepoint so no source can bypass it. v06 (2026-10-12, COST-CONTAINER-001): staleness gate — the worker now runs only inside race windows (cron scale rules) so PENDING docs older than 24h at processing time are marked FAILED ('EXPIRED ...') and never sent, preventing a backlog blast when the container wakes. v07 (2026-12-03, COST-OPEX-MIN-001 step 3): beginShutdown() stops the listener and makes processMessage refuse new work (left PENDING for the next wake); waitForIdle(timeoutMs) waits for the in-flight send; startListening is a no-op once stopping. EXPIRED error text no longer mentions race windows. Review fix: a send that fails while stopping goes back PENDING without incrementing retryCount (error 'Deferred by worker shutdown').",
       "dependencies": [
         "FIREBASE_CONFIG_WORKER-000",
         "WHATSAPP_CLIENT-000"
@@ -35301,7 +35384,7 @@
         "calls": []
       },
       "created": "2026-01-20T21:14:30Z",
-      "lastUpdated": "2026-10-12T22:30:00Z"
+      "lastUpdated": "2026-12-03T10:50:14.350Z"
     },
     {
       "guid": "FIREBASE_CONFIG_WORKER-000",
@@ -37374,9 +37457,9 @@
     },
     {
       "guid": "API_ADMIN_WHATSAPP_HEALTH-000",
-      "version": 4,
+      "version": 5,
       "logic_category": "SECURITY",
-      "description": "Module-level GUID for the admin WhatsApp health-check route. Admin-only GET endpoint checking connectivity to the WhatsApp worker container. v02 added isAdmin Firestore check to prevent non-admin users from probing the internal worker URL. v04 (COST-PROBE-001, 2026-10-14): outside a race window the route answers state:'scheduled_off' without contacting the worker — Container Apps ingress scales from zero on any request, so the panel's 30s probe was cold-starting a billed replica mid-week.",
+      "description": "Module-level GUID for the admin WhatsApp health-check route. Admin-only GET endpoint checking connectivity to the WhatsApp worker container. v02 added isAdmin Firestore check to prevent non-admin users from probing the internal worker URL. v04 (COST-PROBE-001, 2026-10-14): outside a race window the route answers state:'scheduled_off' without contacting the worker — Container Apps ingress scales from zero on any request, so the panel's 30s probe was cold-starting a billed replica mid-week. v05 (COST-OPEX-MIN-001, 2026-12-03, wake on demand): no race windows; the route reads whatsapp_status/current and asks getWorkerPresence() whether the worker is up. Asleep → healthy:null/state:'asleep', no probe, no error_logs write. Second review (D2, D3): the route NEVER fetches the worker (any request restarts the Container Apps cooldown, so the 30 s panel poll kept an awake worker from scaling in). States awake / starting / asleep / attention come from classifyWorkerHealth over whatsapp_status/current and the queue watchdog; attention concerns log to error_logs only on appearance, change, or daily (admin_configuration/whatsAppHealthConcern).",
       "dependencies": [
         "LIB_FIREBASE_ADMIN-000",
         "LIB_WORKER_WINDOW-000"
@@ -37389,16 +37472,19 @@
         "calls": []
       },
       "created": "2026-02-24T00:00:00Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T11:00:46.126Z"
     },
     {
       "guid": "API_ADMIN_WHATSAPP_HEALTH-001",
-      "version": 5,
+      "version": 6,
       "logic_category": "ORCHESTRATION",
-      "description": "GET handler — verifies Firebase Auth token, checks isAdmin in Firestore, validates WHATSAPP_WORKER_URL env var, fetches /health on worker with 5s timeout, returns JSON with healthy flag, response time, and status code. v02 added isAdmin Firestore check. LESSON: this hits the worker /health which is PUBLIC — green here does not prove the app secret is right; check /status. v05: calls getWorkerWindow() before the fetch; inWindow:false returns healthy:null/state:'scheduled_off' with nextWindow, no fetch, no error_logs write.",
+      "description": "GET handler — verifies Firebase Auth token, checks isAdmin in Firestore, validates WHATSAPP_WORKER_URL env var, fetches /health on worker with 5s timeout, returns JSON with healthy flag, response time, and status code. v02 added isAdmin Firestore check. LESSON: this hits the worker /health which is PUBLIC — green here does not prove the app secret is right; check /status. v05: calls getWorkerWindow() before the fetch; inWindow:false returns healthy:null/state:'scheduled_off' with nextWindow, no fetch, no error_logs write. v06: presence gate replaces the race-window gate — reads whatsapp_status/current, calls getWorkerPresence(); awake:false returns state:'asleep' with lastStatus/lastSeen/reason and probed:false. Review fix: when asleep, also reads admin_configuration/whatsAppQueueWatchdogStatus via getQueueConcern(); any presence or queue concern returns healthy:false/state:'attention' (amber) with concerns[] and writes error_logs (HEALTH-ERRORS-001); grey state:'asleep' only when both are clean. Still never probes an asleep worker. Second review: worker fetch, cold-start 'sleeping' state and the worker-HTTP/network error paths removed; reads both status docs in parallel, runs concernLogDecision in a Firestore transaction (falls back to logging if the de-dup record fails, GR#17), returns {healthy, state, error, details:{configured, workerUrl, probed:false, lastStatus, lastSeen, reason, concerns}}. Third review: passes health.transient to concernLogDecision.",
       "dependencies": [
         "LIB_FIREBASE_ADMIN-000",
-        "LIB_WORKER_WINDOW-002"
+        "LIB_WORKER_WINDOW-002",
+        "LIB_WORKER_WINDOW-003",
+        "LIB_WORKER_WINDOW-004",
+        "LIB_WORKER_WINDOW-005"
       ],
       "location": {
         "filePath": "app/src/app/api/admin/whatsapp/health/route.ts",
@@ -37409,7 +37495,7 @@
         "calls": []
       },
       "created": "2026-02-24T00:00:00Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T11:09:37.508Z"
     },
     {
       "guid": "API_ADMIN_OPENF1_DRIVERS-000",
@@ -39238,9 +39324,9 @@
     },
     {
       "guid": "ADMIN_INTERFACE_HEALTH-003",
-      "version": 3,
+      "version": 4,
       "logic_category": "CONFIGURATION",
-      "description": "Check WhatsApp worker interface health by calling the health endpoint. v03 (COST-PROBE-001): state:'scheduled_off' renders as the grey 'off' HealthStatus (Clock badge 'Scheduled off'), not degraded/down.",
+      "description": "Check WhatsApp worker interface health by calling the health endpoint. v03 (COST-PROBE-001): state:'scheduled_off' renders as the grey 'off' HealthStatus (Clock badge 'Scheduled off'), not degraded/down. v04 (COST-OPEX-MIN-001): state:'asleep' (and legacy 'scheduled_off') renders as the grey 'off' status, badge 'Asleep', text 'Asleep (wakes on demand)'. v3.26.5 second review: comments only; the route answers awake (green), starting/attention (amber, route message) or asleep (grey) without probing the worker.",
       "dependencies": [],
       "location": {
         "filePath": "app/src/app/(app)/admin/_components/InterfaceHealthMonitor.tsx",
@@ -39251,7 +39337,7 @@
         "calls": []
       },
       "created": "2026-03-03T19:10:12.267Z",
-      "lastUpdated": "2026-10-14T18:00:00Z"
+      "lastUpdated": "2026-12-03T11:00:46.126Z"
     },
     {
       "guid": "ADMIN_INTERFACE_HEALTH-004",
@@ -54202,10 +54288,12 @@
     },
     {
       "guid": "BACKUP_FUNCTIONS-042",
-      "version": 1,
+      "version": 4,
       "logic_category": "ORCHESTRATION",
-      "description": "whatsAppQueueWatchdog: onSchedule every 15min -> reverts stuck-PROCESSING whatsapp_queue docs to PENDING, wakes the worker on stale-PENDING, counts FAILED in last 24h, writes admin_configuration/whatsAppQueueWatchdogStatus (GR#17 silent-failure detection for WhatsApp delivery).",
-      "dependencies": [],
+      "description": "whatsAppQueueWatchdog: onSchedule every 15min -> reverts stuck-PROCESSING whatsapp_queue docs to PENDING, wakes the worker on stale-PENDING, counts FAILED in last 24h, writes admin_configuration/whatsAppQueueWatchdogStatus (GR#17 silent-failure detection for WhatsApp delivery). v04 BUG-WA-WATCHDOG-BLIND-001 (Aaron 2026-12-03): reads whatsapp_status/current and the previous run's stalePendingRuns; computeWatchdogVerdict (functions/whatsapp-watchdog-verdict.js) raises attention also when stale PENDING survives 2 consecutive runs or the worker status is restore_failed / qr_received / auth_failure / a logged-out shutdown, and holds stale-only wakes back to hourly after 4 consecutive stale runs. Status doc gains stalePendingRuns, workerConcern, wakeSkipped; error_logs still on the transition into attention only. v04 also passes nowMs to the verdict (fifth review). Release v3.26.5 deploys every function in prix6-backup because functions/package-lock.json moved cross-spawn to 7.1.2.",
+      "dependencies": [
+        "WA_WATCHDOG_VERDICT-002"
+      ],
       "location": {
         "filePath": "functions/index.js"
       },
@@ -54214,7 +54302,68 @@
         "calls": []
       },
       "created": "2026-06-20T00:00:00Z",
-      "lastUpdated": "2026-06-20T00:00:00Z"
+      "lastUpdated": "2026-12-03T11:20:03.401Z"
+    },
+    {
+      "guid": "WA_WATCHDOG_VERDICT-000",
+      "version": 2,
+      "logic_category": "VALIDATION",
+      "description": "functions/whatsapp-watchdog-verdict.js module header: pure decision logic for whatsAppQueueWatchdog, split out for testing (BUG-WA-WATCHDOG-BLIND-001, 2026-12-03). Constants STALE_RUNS_FOR_ATTENTION=2, BACKOFF_AFTER_RUNS=4, BACKOFF_EVERY=4. v02 (fifth review): FINAL_SYNC_GRACE_MS (2 min, same as the app) and a toMillis helper added.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/whatsapp-watchdog-verdict.js",
+        "functionName": "(module)"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-042"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-03T11:15:18.885Z",
+      "lastUpdated": "2026-12-03T11:20:03.401Z"
+    },
+    {
+      "guid": "WA_WATCHDOG_VERDICT-001",
+      "version": 2,
+      "logic_category": "VALIDATION",
+      "description": "workerConcernFromStatus(statusDoc): whatsapp_status/current → 'restore_failed' | 'needs_qr_repair' (qr_received, auth_failure) | 'logged_out' (shutdown with details.loggedOut) | null. Mirrors the matching concerns in app/src/lib/worker-window.ts. Pure. v02 (fifth review): takes nowMs; a 'shutdown' also maps to 'never_connected' (everReady === false, or wasReady === false without everReady) and 'sync_failed' (finalSync 'failed', or 'pending' with no timestamp or past FINAL_SYNC_GRACE_MS), with the app's precedence: logged_out, never_connected, sync_failed. The wake after a logout stops with everReady:false, which read as healthy in v01.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/whatsapp-watchdog-verdict.js",
+        "functionName": "workerConcernFromStatus"
+      },
+      "callChain": {
+        "calledBy": [
+          "WA_WATCHDOG_VERDICT-002"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-03T11:15:18.885Z",
+      "lastUpdated": "2026-12-03T11:20:03.401Z"
+    },
+    {
+      "guid": "WA_WATCHDOG_VERDICT-002",
+      "version": 2,
+      "logic_category": "VALIDATION",
+      "description": "computeWatchdogVerdict({requeuedStuck, stalePending, failed24h, prevStalePendingRuns, workerStatusDoc}) → {state 'attention'|'ok', stalePendingRuns, workerConcern, shouldWake, wakeSkipped, reasons[]}. Attention on requeuedStuck, failed24h, stale PENDING for 2+ consecutive runs, or a worker concern. A requeue always wakes; stale-only wakes are held back to every 4th run after 4 consecutive stale runs. Pure. v02: takes nowMs (the watchdog passes its run time) and hands it to workerConcernFromStatus.",
+      "dependencies": [
+        "WA_WATCHDOG_VERDICT-001"
+      ],
+      "location": {
+        "filePath": "functions/whatsapp-watchdog-verdict.js",
+        "functionName": "computeWatchdogVerdict"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-042"
+        ],
+        "calls": [
+          "WA_WATCHDOG_VERDICT-001"
+        ]
+      },
+      "created": "2026-12-03T11:15:18.885Z",
+      "lastUpdated": "2026-12-03T11:20:03.401Z"
     },
     {
       "guid": "ADMIN_WHATSAPP-021c",
@@ -57640,9 +57789,9 @@
     },
     {
       "guid": "WORKER_SCALE_SCHEDULE-000",
-      "version": 1,
+      "version": 2,
       "logic_category": "INFRASTRUCTURE",
-      "description": "COST-CONTAINER-001 (2026-10-12): generates the Azure Container Apps KEDA cron scale rules for prixsix-whatsapp from the race calendar in app/src/lib/data.ts — one rule per remaining race, 00:00 UTC three days before race day to 00:00 UTC two days after, desiredReplicas 1, with minReplicas 0 / maxReplicas 1 so the worker is OFF between race windows (was always-on, £28/month). Emits --json rules, --patch ARM body, or a table. Refuses empty/past/duplicate/over-10-rule schedules. Must be re-run (deploy-container-app.ps1) whenever the calendar changes — cron has no year.",
+      "description": "v02 (COST-OPEX-MIN-001 step 3, Aaron 2026-12-03, wake on demand): emits the scale for the prixsix-whatsapp Container App — minReplicas 0, maxReplicas 1, and ONE KEDA cron rule, keepalive-weekly (Wednesdays 12:00-12:10 UTC), so the linked device is not dropped in long quiet spells. No race windows and no data.ts read: the worker is woken by requests (wakeWhatsAppWorker, hot-news warm-up, queue watchdog) and scales to zero after the 300 s cooldown. Output --json rules, --patch ARM merge-patch body (replaces the old race rules), or a summary. v01 (COST-CONTAINER-001, 2026-10-12) emitted one cron rule per remaining race from data.ts.",
       "dependencies": [],
       "location": {
         "filePath": "whatsapp-worker/scale-schedule.js"
@@ -57654,13 +57803,13 @@
         "calls": []
       },
       "created": "2026-10-12T22:30:00Z",
-      "lastUpdated": "2026-10-12T22:30:00Z"
+      "lastUpdated": "2026-12-03T10:39:53.379Z"
     },
     {
       "guid": "WORKER_DEPLOY_SCRIPT-000",
-      "version": 3,
+      "version": 4,
       "logic_category": "INFRASTRUCTURE",
-      "description": "Deploys the WhatsApp worker to Azure Container Apps. v03 (2026-10-12): cloud build via az acr build tagged with the package.json version; image update that leaves env vars untouched (v02 regenerated WHATSAPP_APP_SECRET from a local file — would have rotated the HMAC secret on any other machine); applies the race-window scale schedule from scale-schedule.js with its own revisionSuffix and polls provisioningState (a PATCH without a new suffix is Accepted then fails silently); verifies /health reports the new version. Born of the 2.2.5 fix that was committed 2026-09-11 and never deployed.",
+      "description": "Deploys the WhatsApp worker to Azure Container Apps. v03 (2026-10-12): cloud build via az acr build tagged with the package.json version; image update that leaves env vars untouched (v02 regenerated WHATSAPP_APP_SECRET from a local file — would have rotated the HMAC secret on any other machine); applies the race-window scale schedule from scale-schedule.js with its own revisionSuffix and polls provisioningState (a PATCH without a new suffix is Accepted then fails silently); verifies /health reports the new version. Born of the 2.2.5 fix that was committed 2026-09-11 and never deployed. v04 (2026-12-03, COST-OPEX-MIN-001 step 3): Phase 2 also sets 0.5 vCPU / 1.0Gi (was 1 / 2Gi) in the same revision as the image; Phase 3 applies the wake-on-demand scale (weekly keep-alive rule only); Phase 4's /health poll itself wakes the worker.",
       "dependencies": [
         "WORKER_SCALE_SCHEDULE-000"
       ],
@@ -57674,7 +57823,7 @@
         ]
       },
       "created": "2026-10-12T22:30:00Z",
-      "lastUpdated": "2026-10-12T22:30:00Z"
+      "lastUpdated": "2026-12-03T10:39:53.379Z"
     },
     {
       "guid": "LIB_CHEAT_CHECK-000",
@@ -58620,7 +58769,7 @@
       }
     }
   },
-  "last_updated": "2026-10-26",
+  "last_updated": "2026-12-03",
   "lessons": [
     {
       "id": "WA-HEALTH-PUBLIC",

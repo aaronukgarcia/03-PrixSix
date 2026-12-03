@@ -1,7 +1,14 @@
 # ============================================================
 # Prix Six WhatsApp Worker - Azure Container Apps Deployment
 # ============================================================
-# GUID: WORKER_DEPLOY_SCRIPT-000-v03
+# GUID: WORKER_DEPLOY_SCRIPT-000-v04
+# v04 (2026-12-03, COST-OPEX-MIN-001 step 3, "wake on demand"):
+#   * Phase 3 applies the wake-on-demand scale (scale-schedule.js v02): minReplicas 0, maxReplicas 1,
+#     no race windows, one weekly keep-alive cron rule. The worker starts when a request reaches it
+#     (wakeWhatsAppWorker, the hot-news warm-up, the queue watchdog) and scales to zero after the
+#     cooldown. Nothing to regenerate when the race calendar changes.
+#   * Phase 2 also sets the container size to 0.5 vCPU / 1 GiB (was 1 vCPU / 2 GiB, sized for the old
+#     Puppeteer client; Baileys peaks near 120 MiB). Half the size halves the billed seconds per wake.
 # v03 (2026-10-12, COST-CONTAINER-001 + the undeployed-2.2.5 lesson):
 #   * Builds in the cloud with `az acr build` (no local Docker needed) and tags the image with the
 #     version from package.json AND :latest, so /health can prove what is running.
@@ -16,7 +23,8 @@
 #     QUEUE_PROCESSOR-000 already awaits waitForStable() before every send, so that failure cannot
 #     recur. Re-run with -SkipBuild whenever app/src/lib/data.ts changes (new season, moved race).
 #   * Verifies the deploy: polls /health until it reports the new version, or fails loudly.
-# Cost: ACR Tasks build ~GBP 0.02 per run; the app bills only while a window is open.
+# Cost: ACR Tasks build ~GBP 0.02 per run; the app bills only while a replica is up (a few minutes per
+# wake, inside the Container Apps free monthly grant at 0.5 vCPU).
 # Run from this folder:  .\deploy-container-app.ps1 [-SkipBuild] [-SkipSchedule]
 
 param(
@@ -36,6 +44,8 @@ $CONTAINER_APP_NAME  = "prixsix-whatsapp"
 $IMAGE_NAME          = "prixsix-whatsapp-worker"
 $APP_ID              = "/subscriptions/$SUBSCRIPTION/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.App/containerApps/$CONTAINER_APP_NAME"
 $API                 = "2024-03-01"
+$CPU                 = "0.5"     # v04: valid Container Apps pairing with 1.0Gi
+$MEMORY              = "1.0Gi"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
@@ -60,21 +70,26 @@ if (-not $SkipBuild) {
     if ($tags -notcontains $VERSION) { throw "Tag $VERSION is not in $ACR_NAME/$IMAGE_NAME - run without -SkipBuild" }
 }
 
-Write-Host "`n=== Phase 2: point the app at the new image (env vars untouched) ===" -ForegroundColor Cyan
+Write-Host "`n=== Phase 2: point the app at the new image and size (env vars untouched) ===" -ForegroundColor Cyan
 $SUFFIX = "v" + ($VERSION -replace '\.', '')
-$currentImage = & $az rest --method get --url "https://management.azure.com${APP_ID}?api-version=$API" --query "properties.template.containers[0].image" -o tsv
-if ($currentImage -eq $IMAGE) {
-    Write-Host "App already runs $IMAGE - no new revision needed" -ForegroundColor Green
+$current = & $az rest --method get --url "https://management.azure.com${APP_ID}?api-version=$API" `
+    --query "properties.template.containers[0].{image:image,cpu:resources.cpu,memory:resources.memory}" -o json | ConvertFrom-Json
+# Memory comes back as "1Gi" or "1.0Gi" depending on how it was set; compare the number only.
+$memNow = [double](($current.memory -replace 'Gi', ''))
+$memWant = [double](($MEMORY -replace 'Gi', ''))
+$sameSize = ([double]$current.cpu -eq [double]$CPU) -and ($memNow -eq $memWant)
+if ($current.image -eq $IMAGE -and $sameSize) {
+    Write-Host "App already runs $IMAGE at $CPU vCPU / $MEMORY - no new revision needed" -ForegroundColor Green
 } else {
     $revision = & $az containerapp update --name $CONTAINER_APP_NAME --resource-group $RESOURCE_GROUP `
-        --image $IMAGE --revision-suffix $SUFFIX `
+        --image $IMAGE --cpu $CPU --memory $MEMORY --revision-suffix $SUFFIX `
         --query properties.latestRevisionName -o tsv
     if ($LASTEXITCODE -ne 0) { throw "az containerapp update failed" }
-    Write-Host "Revision: $revision" -ForegroundColor Green
+    Write-Host "Revision: $revision ($CPU vCPU / $MEMORY)" -ForegroundColor Green
 }
 
 if (-not $SkipSchedule) {
-    Write-Host "`n=== Phase 3: race-window scale schedule ===" -ForegroundColor Cyan
+    Write-Host "`n=== Phase 3: wake-on-demand scale (weekly keep-alive rule only) ===" -ForegroundColor Cyan
     node "$here\scale-schedule.js"
     if ($LASTEXITCODE -ne 0) { throw "scale-schedule.js refused to produce a schedule" }
     # A template change needs a NEW revision name. The suffix set in Phase 2 is sticky, so a PATCH
@@ -103,6 +118,8 @@ if (-not $SkipSchedule) {
 }
 
 Write-Host "`n=== Phase 4: verify /health reports $VERSION ===" -ForegroundColor Cyan
+# The first /health request wakes the scaled-to-zero worker (cold start ~15-60 s), so polling here
+# both starts it and proves the version. It scales back to zero after the cooldown.
 $FQDN = & $az containerapp show --name $CONTAINER_APP_NAME --resource-group $RESOURCE_GROUP --query properties.configuration.ingress.fqdn -o tsv
 $deadline = (Get-Date).AddMinutes(5)
 $live = $null
@@ -117,7 +134,7 @@ while ((Get-Date) -lt $deadline) {
 if ($live -eq $VERSION) {
     Write-Host "LIVE: https://$FQDN/health reports $live" -ForegroundColor Green
 } else {
-    Write-Host "NOT VERIFIED: /health reports '$live' (wanted $VERSION). If a race window is not open the app is" -ForegroundColor Red
-    Write-Host "scaled to zero by design - check 'az containerapp replica list' and the schedule above." -ForegroundColor Red
+    Write-Host "NOT VERIFIED: /health reports '$live' (wanted $VERSION). The request should have woken the worker;" -ForegroundColor Red
+    Write-Host "check 'az containerapp replica list' and 'az containerapp logs show' for a failed start." -ForegroundColor Red
     exit 1
 }

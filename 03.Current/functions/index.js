@@ -27,6 +27,7 @@ const { FirestoreAdminClient } = require("@google-cloud/firestore").v1;
 const { Storage } = require("@google-cloud/storage");
 const crypto = require("crypto");
 const ERROR_CODES = require("./error-codes.json");
+const { computeWatchdogVerdict } = require("./whatsapp-watchdog-verdict"); // BUG-WA-WATCHDOG-BLIND-001
 
 // GUID: BACKUP_FUNCTIONS-001-v03
 // [Intent] Initialise the Firebase Admin SDK once at cold-start so all
@@ -3170,7 +3171,7 @@ exports.billcelerationTick = onSchedule(
   }
 );
 
-// GUID: BACKUP_FUNCTIONS-042-v03
+// GUID: BACKUP_FUNCTIONS-042-v04
 // @BUGFIX HEALTH-ERRORS-001: catch path now writes a registry-shaped error_logs entry
 //   (PX-3403) — the watchdog watching for silent failures must not itself fail silently.
 // @BUGFIX HEALTH-ERRORS-001 (v03): DETECTED unhealthy delivery (state "attention") now also
@@ -3189,9 +3190,17 @@ exports.billcelerationTick = onSchedule(
  *            2. STALE PENDING — a doc sitting PENDING well past enqueue (worker asleep / listener
  *               wedged). Wake the worker by POSTing the HMAC-signed /process-queue endpoint.
  *          Also count FAILED docs in the last 24h so a delivery regression is visible, not silent.
+ *          v04 BUG-WA-WATCHDOG-BLIND-001 (Aaron 2026-12-03): a worker that cannot start left PENDING
+ *          docs stale for ever with state "ok" (only a running worker marks them EXPIRED). The verdict
+ *          (functions/whatsapp-watchdog-verdict.js) now also raises attention when stale PENDING
+ *          survives two consecutive runs, or when whatsapp_status/current shows restore_failed, a QR
+ *          re-pair status, or a shutdown that was logged out, never connected or lost its final auth
+ *          save; and after an hour of wakes that did not drain
+ *          the queue it wakes only hourly (each wake of a worker that cannot start crash-loops for
+ *          about 5 billed minutes). New status fields: stalePendingRuns, workerConcern, wakeSkipped.
  * [Inbound Trigger] Cloud Scheduler cron: every 15 min.
- * [Downstream Impact] Mutates whatsapp_queue (PROCESSING->PENDING requeues only), may POST to the
- *          worker /process-queue, writes admin_configuration/whatsAppQueueWatchdogStatus and an
+ * [Downstream Impact] Mutates whatsapp_queue (PROCESSING->PENDING requeues only), reads
+ *          whatsapp_status/current, may POST to the worker /process-queue, writes admin_configuration/whatsAppQueueWatchdogStatus and an
  *          audit_log entry when it takes action. Reads WHATSAPP_APP_SECRET to sign the wake request.
  */
 exports.whatsAppQueueWatchdog = onSchedule(
@@ -3225,10 +3234,14 @@ exports.whatsAppQueueWatchdog = onSchedule(
       // The error_logs entry below fires only on the TRANSITION into "attention" — a lingering
       // failed24h count would otherwise re-log every 15-minute run (up to 96 entries/day per
       // failed message) and drown /triage-errors. Status doc + audit_logs still record every run.
+      // BUG-WA-WATCHDOG-BLIND-001: the same read carries stalePendingRuns (consecutive stale runs).
       let prevState = null;
+      let prevStalePendingRuns = 0;
       try {
         const prevSnap = await statusRef.get();
-        prevState = prevSnap.exists ? (prevSnap.data().state || null) : null;
+        const prev = prevSnap.exists ? prevSnap.data() : {};
+        prevState = prev.state || null;
+        prevStalePendingRuns = Number.isInteger(prev.stalePendingRuns) ? prev.stalePendingRuns : 0;
       } catch (e) { /* best-effort — treat unknown as non-attention so a real fault still logs */ }
 
       // 1. STUCK PROCESSING — revert to PENDING so the worker re-sends.
@@ -3247,7 +3260,7 @@ exports.whatsAppQueueWatchdog = onSchedule(
         }
       }
 
-      // 2. STALE PENDING — wake the worker if anything has been waiting too long.
+      // 2. STALE PENDING — counted here; the wake decision comes from the verdict below.
       const pendingSnap = await db.collection("whatsapp_queue").where("status", "==", "PENDING").get();
       let stalePending = 0;
       pendingSnap.forEach((doc) => {
@@ -3256,8 +3269,34 @@ exports.whatsAppQueueWatchdog = onSchedule(
         if (now - createdAt > PENDING_STALE_MS) stalePending++;
       });
 
+      // 3. FAILED in last 24h — surface a delivery regression instead of letting it stay silent.
+      // Single-field query (no composite index) + in-memory date filter; FAILED docs are rare.
+      const sinceMs = now - 24 * 60 * 60 * 1000;
+      const failedSnap = await db.collection("whatsapp_queue").where("status", "==", "FAILED").get();
+      let failed24h = 0;
+      failedSnap.forEach((doc) => {
+        const x = doc.data();
+        const createdAt = x.createdAt && x.createdAt.toMillis ? x.createdAt.toMillis() : 0;
+        if (createdAt >= sinceMs) failed24h++;
+      });
+
+      // 4. BUG-WA-WATCHDOG-BLIND-001: the worker's own status (restore_failed, QR re-pair, logged out).
+      let workerStatusDoc = null;
+      try {
+        const workerSnap = await db.collection("whatsapp_status").doc("current").get();
+        workerStatusDoc = workerSnap.exists ? workerSnap.data() : null;
+      } catch (e) {
+        console.error(JSON.stringify({ severity: "WARNING", message: "WA_QUEUE_WATCHDOG_STATUS_READ_FAILED", correlationId, error: e.message || String(e) }));
+      }
+
+      // 5. Verdict (functions/whatsapp-watchdog-verdict.js): attention on stuck sends, FAILED in 24 h,
+      //    stale PENDING on 2 consecutive runs, or a worker that cannot deliver; wake back-off after
+      //    an hour of wakes that did not drain the queue.
+      const verdict = computeWatchdogVerdict({ requeuedStuck, stalePending, failed24h, prevStalePendingRuns, workerStatusDoc, nowMs: now });
+      const state = verdict.state;
+
       let woke = false;
-      if (stalePending > 0 || requeuedStuck > 0) {
+      if (verdict.shouldWake) {
         const secret = process.env.WHATSAPP_APP_SECRET;
         if (secret) {
           try {
@@ -3272,45 +3311,37 @@ exports.whatsAppQueueWatchdog = onSchedule(
         }
       }
 
-      // 3. FAILED in last 24h — surface a delivery regression instead of letting it stay silent.
-      // Single-field query (no composite index) + in-memory date filter; FAILED docs are rare.
-      const sinceMs = now - 24 * 60 * 60 * 1000;
-      const failedSnap = await db.collection("whatsapp_queue").where("status", "==", "FAILED").get();
-      let failed24h = 0;
-      failedSnap.forEach((doc) => {
-        const x = doc.data();
-        const createdAt = x.createdAt && x.createdAt.toMillis ? x.createdAt.toMillis() : 0;
-        if (createdAt >= sinceMs) failed24h++;
-      });
+      const runFields = {
+        requeuedStuck, stalePending, failed24h, workerWoke: woke,
+        stalePendingRuns: verdict.stalePendingRuns, workerConcern: verdict.workerConcern, wakeSkipped: verdict.wakeSkipped,
+      };
 
-      const state = (requeuedStuck > 0 || failed24h > 0) ? "attention" : "ok";
-
-      // @BUGFIX HEALTH-ERRORS-001: the watchdog DETECTING unhealthy delivery (stuck sends
-      // reverted, or FAILED messages in the last 24h) is itself a health failure signal —
-      // Aaron's rule says it must land in error_logs, not only in the status doc/audit trail.
-      // Logged once per ok→attention transition (see prevState comment above) to avoid spam.
+      // @BUGFIX HEALTH-ERRORS-001: the watchdog DETECTING unhealthy delivery is itself a health
+      // failure signal — Aaron's rule says it must land in error_logs, not only in the status
+      // doc/audit trail. Logged once per ok→attention transition (see prevState comment above).
       if (state === "attention" && prevState !== "attention") {
         await writeErrorLog(db, {
           code: ERROR_CODES.WHATSAPP_DELIVERY_UNHEALTHY.code,
-          message: `whatsAppQueueWatchdog detected unhealthy WhatsApp delivery: requeuedStuck=${requeuedStuck} failed24h=${failed24h} stalePending=${stalePending}`,
+          message: `whatsAppQueueWatchdog detected unhealthy WhatsApp delivery: ${verdict.reasons.join(", ")}`,
           correlationId,
-          context: { source: "functions/whatsAppQueueWatchdog", requeuedStuck, stalePending, failed24h, workerWoke: woke },
+          context: { source: "functions/whatsAppQueueWatchdog", ...runFields },
         });
       }
 
-      if (requeuedStuck > 0 || stalePending > 0 || failed24h > 0) {
+      if (requeuedStuck > 0 || stalePending > 0 || failed24h > 0 || verdict.workerConcern) {
         await db.collection("audit_logs").add({
           userId: "system",
           action: "WHATSAPP_QUEUE_WATCHDOG",
-          details: { requeuedStuck, stalePending, failed24h, workerWoke: woke },
+          details: runFields,
           correlationId,
           timestamp: Timestamp.now(),
         }).catch(() => {});
       }
 
-      await writeStatus(state, `requeuedStuck=${requeuedStuck} stalePending=${stalePending} failed24h=${failed24h} woke=${woke}`,
-        { requeuedStuck, stalePending, failed24h, workerWoke: woke });
-      console.log(JSON.stringify({ severity: "INFO", message: "WA_QUEUE_WATCHDOG_OK", correlationId, requeuedStuck, stalePending, failed24h, woke }));
+      const detail = `requeuedStuck=${requeuedStuck} stalePending=${stalePending} (runs=${verdict.stalePendingRuns}) failed24h=${failed24h} ` +
+        `woke=${woke}${verdict.wakeSkipped ? " (wake held back)" : ""}${verdict.workerConcern ? ` worker=${verdict.workerConcern}` : ""}`;
+      await writeStatus(state, detail, runFields);
+      console.log(JSON.stringify({ severity: "INFO", message: "WA_QUEUE_WATCHDOG_OK", correlationId, state, ...runFields }));
     } catch (err) {
       await writeStatus("error", err.message || String(err));
       console.error(JSON.stringify({ severity: "ERROR", message: "WA_QUEUE_WATCHDOG_FAILED", correlationId, error: err.message || String(err) }));

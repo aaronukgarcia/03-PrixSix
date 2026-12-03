@@ -1,5 +1,77 @@
 # Changelog
 
+## v3.26.5 — 2026-12-03 (WhatsApp worker 2.2.9, Cloud Functions)
+
+### WhatsApp worker wakes on demand instead of running through race weekends (COST-OPEX-MIN-001 step 3)
+
+The WhatsApp worker used to run non-stop from three days before each race to two days after it, about £14 a month in a three-race month. The schedule wasn't needed to deliver messages: every queued message already wakes the worker, and all 68 messages in the 21 days to 3 December went out within a minute, including on 14 to 17 November, when no race window was open. Players should notice no difference.
+
+- **No race windows.** The container sits at zero replicas until a request reaches it. Three things wake it: the wake call after each enqueue, the 07:00 hot-news warm-up, and the queue watchdog for anything waiting over 10 minutes. It scales back to zero about 5 minutes after its last request. The only scheduled run left is 10 minutes every Wednesday at 12:00 UTC, so WhatsApp doesn't drop the linked device over the winter or summer break. The schedule no longer reads the race calendar, so nothing needs regenerating when the 2027 calendar lands.
+- **Smaller container:** 0.5 vCPU and 1 GiB, down from 1 vCPU and 2 GiB. The 2 GiB size dated from the old Puppeteer client; Baileys peaks around 120 MiB. Each wake bills half as much, and the expected total sits inside the Container Apps free monthly allowance.
+- **Clean shutdown (worker 2.2.9).** The worker now stops after every wake, not once per race weekend, so it shuts down in order:
+  - finishes the message it's sending;
+  - closes the WhatsApp socket without logging out;
+  - saves its login state to blob storage before the replica is killed.
+
+  It records `shutdown` in `whatsapp_status/current` and writes a heartbeat there every 3 minutes while connected.
+- **Admin health panel:** the WhatsApp card no longer contacts the worker at all. Any request restarts the worker's scale-down countdown, so the panel's 30-second check would wake an asleep worker and keep an awake one running for as long as the panel was open. The card now reads the worker's own status and the queue watchdog from Firestore (`lib/worker-window.ts`, rewritten). It shows one of four states:
+  - **green:** connected;
+  - **amber "starting":** a wake is in progress;
+  - **grey "Asleep (wakes on demand)":** the last run stopped cleanly after connecting, and the queue is clean;
+  - **amber "needs attention":** something is wrong, with the reason given:
+    - the last run never connected;
+    - a QR re-pair is needed;
+    - restoring the login from blob storage failed;
+    - WhatsApp logged the device out;
+    - the final login save on shutdown failed or never finished;
+    - the last run crashed or was killed without a clean stop;
+    - messages are waiting over 10 minutes;
+    - messages failed in the last 24 hours.
+
+  A concern is written to `error_logs` once when it appears or changes, and once a day while it lasts. It is not written on every check, and the brief "starting" moment of each wake doesn't reset it, so a fault that repeats on every wake logs once. The de-dup record is `admin_configuration/whatsAppHealthConcern`.
+- **Hostile-review fixes, six rounds before commit** (round six found nothing to fix):
+  - **Login restore.** The worker now retries a failed restore three times. If it still fails, it doesn't connect, and Container Apps restarts it to try again. A half-restored login could otherwise have overwritten the paired session in blob storage (forcing a QR re-pair), or run on keys that could never be saved. The worker writes its login state back only when it is paired, restored cleanly and not logged out.
+  - **Logout.** After WhatsApp logs the device out, nothing is uploaded again. Previously the next sync put the revoked session straight back, so every later wake would hit a 401 with no QR code.
+  - **Final save.** It now waits for any save already running and for its queued follow-up, starts one second after the socket closes, and skips any JSON file caught half-written.
+  - **Shutdown status.** `shutdown` is now recorded before the final save. A slow save can no longer leave the status looking like a crash. The status also records whether the run ever connected, so a drop during the last few seconds isn't reported as "never connected".
+  - **Reconnects and retries.** Reconnects are blocked from the moment shutdown starts, and a send interrupted by shutdown goes back to the queue without using up a retry.
+  - **Round three.**
+    - The final save now reports success or failure. A failure shows on the panel, because the next wake would restore older keys.
+    - A logout waits for any save in progress before clearing blob storage.
+    - The blob container check retries along with the restore.
+    - The heartbeat re-asserts the worker's status, so a late `shutdown` from an old replica during a deploy can't make a running worker look asleep.
+  - **Round four.**
+    - A skipped or partial final save is never reported as ok.
+    - Once shutdown begins, only the `shutdown` status can be written.
+    - A recovered keep-alive blip writes `ready` again.
+    - Local-disk mode doesn't report a missing save.
+  - **Round five.**
+    - The watchdog also flags a last run that never connected or lost its final save, so a logged-out device stays flagged after the next wake.
+
+### Queue watchdog alerts when the worker can't start (BUG-WA-WATCHDOG-BLIND-001)
+
+If the worker couldn't start at all (failed login restore, broken image, crash loop, lost secret), queued messages stayed PENDING for ever, because only a running worker marks them expired. The watchdog kept reporting `ok` and woke the worker every 15 minutes, and nobody was told unless an admin opened the health panel. `whatsAppQueueWatchdog` now also raises **attention**, logged once to `error_logs` as before:
+
+- when messages are still waiting on its second run in a row, meaning the previous wake didn't drain them;
+- when the worker's own status shows `restore_failed` or a QR re-pair, or its last run was logged out, never connected, or lost its final login save. These match the health panel's checks.
+
+After an hour of wakes that didn't help, it wakes the worker only hourly, because each wake of a worker that can't start crash-loops for about 5 billed minutes. The decision logic is in `functions/whatsapp-watchdog-verdict.js`, tested on its own and through the real handler. Needs a functions deploy (see the deploy order below).
+
+### Dependency security patches (SEC-DEP-CROSSSPAWN-001, SAFE-ADV-113; SEC-DEP-WS-001)
+
+`cross-spawn` goes from 7.0.6 to 7.1.2 in the app, worker and functions lockfiles. The advisory is critical: command injection on Windows when spawning batch files. All three were written with npm 10, which App Hosting, the worker image and the Cloud Functions build use, and 7.1.x was checked before install: same publisher, same dependencies, no install scripts. Production runs on Linux, so the live exposure was the dev laptop's tooling. In the app and worker lockfiles also:
+
+- `ws` 8.22.0 (app) and 8.21.1 (worker) go to 8.23.1. The advisory is high: memory exhaustion from unbounded automatic pongs.
+- `websocket-driver` 0.7.5 goes to 0.8.3, which brings `websocket-extensions` 0.3.0. The advisory is critical: DoS from a malformed handshake header.
+
+The new versions were checked the same way, and their code was diffed. The ws client change is the cap on pending automatic pongs, and Baileys' WhatsApp socket uses ws the same way as before. Realtime Database is not used, so websocket-driver's code never runs. The functions lockfile still has `websocket-driver` 0.7.5 (critical). The functions don't use Realtime Database either, so its code never runs there; it stays open under SEC-DEP-WS-001. npm audit now shows no critical or high findings in the worker. The app has no criticals, and its 9 remaining highs are the known no-fix chain (genkit, grpc-js, zod, firebase).
+
+Deploy order:
+
+1. The worker (`whatsapp-worker/deploy-container-app.ps1`). Wait for its first `shutdown` status in `whatsapp_status/current`. Worker 2.2.8 writes no heartbeat, so the new panel would show it as "needs attention" between its status changes.
+2. All Cloud Functions: `firebase deploy --only functions:prix6-backup`. The watchdog code changed, and the cross-spawn patch reaches a function only when that function is redeployed. Set `FUNCTIONS_DISCOVERY_TIMEOUT=60`, because the 10 s default timed out on the 26 October deploy. Nothing else is pending: every function was last deployed on 27 October, after the last functions commit.
+3. Merge for the app build.
+
 ## v3.26.4 — 2026-11-28
 
 ### Repository clean-up (SEC-007). No feature or behaviour changes.

@@ -1,6 +1,46 @@
 {
-  "lastUpdated": "2026-10-29",
+  "lastUpdated": "2026-12-03",
   "commits": [
+    {
+      "id": "be2b273",
+      "date": "2026-11-28",
+      "version": "3.26.4",
+      "author": "aaron garcia",
+      "message": "chore: repo clean-up, remove 16 dead tracked files and stop media reaching git (v3.26.4)",
+      "major": false
+    },
+    {
+      "id": "4fdf9fe",
+      "date": "2026-11-18",
+      "version": "3.4.x",
+      "author": "aaron garcia",
+      "message": "chore: forge upgrade, GGR.md re-rendered with GGR94 and GGR95, five hook commands use CLAUDE_PROJECT_DIR paths (SAFE-475, docs and hook-only, no version bump)",
+      "major": false
+    },
+    {
+      "id": "5aa75ba",
+      "date": "2026-11-06",
+      "version": "3.4.x",
+      "author": "aaron garcia",
+      "message": "docs: burn report and refactor-to-save cost plan, whole-year bill and Gemini key deletion recorded (docs-only, no version bump)",
+      "major": false
+    },
+    {
+      "id": "b19b4d6",
+      "date": "2026-10-29",
+      "version": "3.4.x",
+      "author": "aaron garcia",
+      "message": "docs: GGR.md re-rendered by forge, GGR93 central library check added (docs-only, no version bump)",
+      "major": false
+    },
+    {
+      "id": "811fbe7",
+      "date": "2026-10-29",
+      "version": "3.26.3",
+      "author": "aaron garcia",
+      "message": "fix: patch the six SAFE-ADV-076 high dependency advisories, zod 4, msal 7 and jaeger 2 overrides, genkit-cli removed (v3.26.3)",
+      "major": false
+    },
     {
       "id": "78e5cd3",
       "date": "2026-10-28",

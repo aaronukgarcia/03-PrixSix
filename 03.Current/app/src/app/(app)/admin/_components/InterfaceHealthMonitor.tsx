@@ -197,7 +197,11 @@ export function InterfaceHealthMonitor() {
         }
     };
 
-    // GUID: ADMIN_INTERFACE_HEALTH-003-v03
+    // GUID: ADMIN_INTERFACE_HEALTH-003-v04
+    // @COST COST-OPEX-MIN-001 (v04): the route never contacts the worker any more; it answers from
+    //   Firestore with state 'awake' (healthy:true, green), 'starting' or 'attention' (healthy:false,
+    //   amber, the route's message shown), or 'asleep' (grey 'off' status, labelled "Asleep").
+    //   'scheduled_off' and 'sleeping' are still accepted so a page loaded before the release works.
     // @COST COST-PROBE-001 (v03): state:'scheduled_off' from the route (outside a race window, worker
     //   deliberately not probed) renders as the grey 'off' status, not degraded/down.
     // [Intent] Check WhatsApp worker interface health by calling the health endpoint.
@@ -208,8 +212,8 @@ export function InterfaceHealthMonitor() {
 
         try {
             const res = await fetch('/api/admin/whatsapp/health', {
-                // 15s — longer than the route's own 10s worker probe so the route's "sleeping"
-                // response (returned at ~10s on a cold start) arrives before this client aborts.
+                // 15s. The route no longer probes the worker (v3.26.5) and answers in well under a
+                // second; the budget is kept generous for a cold App Hosting instance.
                 headers: { 'Authorization': `Bearer ${token}` },
                 signal: AbortSignal.timeout(15000),
             });
@@ -221,7 +225,7 @@ export function InterfaceHealthMonitor() {
                 const json = await res.json();
                 // @COLD_START (v3.1.19): healthy:null / state:'sleeping' means the scale-to-zero worker
                 //   is asleep (not an outage) — render amber 'degraded' with a clear, non-alarming note.
-                const isScheduledOff = json.state === 'scheduled_off';
+                const isScheduledOff = json.state === 'asleep' || json.state === 'scheduled_off';
                 const isSleeping = !isScheduledOff && (json.healthy === null || json.state === 'sleeping');
                 setWhatsappHealth({
                     name: 'WhatsApp Worker',
@@ -231,7 +235,7 @@ export function InterfaceHealthMonitor() {
                     error: json.healthy === true
                         ? null
                         : isScheduledOff
-                            ? (json.error || 'Worker scheduled off outside race windows — not probed')
+                            ? (json.error || 'Worker asleep — wakes on demand when a message is queued — not probed')
                             : (isSleeping ? 'Worker asleep (scale-to-zero) — wakes on first message' : (json.error || 'Service degraded')),
                     details: {
                         authenticated: true,
@@ -558,7 +562,7 @@ export function InterfaceHealthMonitor() {
                 return (
                     <Badge variant="outline" className="bg-muted text-muted-foreground border-muted-foreground/20">
                         <Clock className="h-3 w-3 mr-1" />
-                        Scheduled off
+                        Asleep
                     </Badge>
                 );
         }
@@ -607,7 +611,7 @@ export function InterfaceHealthMonitor() {
                         {health.status === 'degraded' && 'Service degraded'}
                         {health.status === 'down' && 'Service unavailable'}
                         {health.status === 'checking' && 'Checking status...'}
-                        {health.status === 'off' && 'Scheduled off (outside race window)'}
+                        {health.status === 'off' && 'Asleep (wakes on demand)'}
                     </span>
                 </div>
 

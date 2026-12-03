@@ -1,4 +1,11 @@
-// GUID: QUEUE_PROCESSOR-000-v06
+// GUID: QUEUE_PROCESSOR-000-v07
+// @FEATURE (v07, 2026-12-03, COST-OPEX-MIN-001 step 3, "wake on demand"): the replica now scales to
+// zero a few minutes after every wake, so SIGTERM arrives often. beginShutdown() stops the listener
+// and makes processMessage() refuse new work (a processAllPending() loop stops after the message in
+// hand); waitForIdle() lets index.ts wait for that in-flight send to reach SENT/PENDING/FAILED before
+// the socket closes. Anything still PENDING is picked up by the next wake (the watchdog wakes the
+// worker for PENDING older than 10 min). The 24h staleness gate below stays as a backstop; with
+// wake-on-demand a message should only reach it if the worker could not start for a whole day.
 // @FEATURE (v06, 2026-10-12, COST-CONTAINER-001): staleness gate. The worker now runs ONLY inside a
 // race window (cron scale rules, see ../scale-schedule.js) and is at zero replicas between races, so
 // whatsapp_queue can accumulate days-old PENDING docs (daily 07:00 hot-news, ad-hoc alerts) that
@@ -35,6 +42,8 @@ export class QueueProcessor {
   private whatsapp: WhatsAppClient;
   private isProcessing: boolean = false;
   private unsubscribe: (() => void) | null = null;
+  // v07: set once by beginShutdown(); blocks new sends and listener restarts for the rest of the process.
+  private stopping: boolean = false;
 
   // Rate limiting
   private lastMessageTime: number = 0;
@@ -57,6 +66,9 @@ export class QueueProcessor {
    * Start listening to the queue collection
    */
   startListening(): void {
+    // v07: main() can reach here after SIGTERM (it waits up to 2 min for WhatsApp to be ready), and
+    // the error handler below restarts the listener after 5 s — neither may run once we are stopping.
+    if (this.stopping) return;
     console.log('👂 Starting queue listener...');
 
     const queueRef = this.db
@@ -99,9 +111,40 @@ export class QueueProcessor {
   }
 
   /**
+   * v07: start a graceful stop — no new messages are taken from here on; the one in hand (if any)
+   * runs to completion. Pair with waitForIdle().
+   */
+  beginShutdown(): void {
+    this.stopping = true;
+    this.stopListening();
+  }
+
+  /**
+   * v07: resolve true once no send is in flight, or false after timeoutMs (the caller then stops
+   * anyway; a doc left PROCESSING is reverted to PENDING by whatsAppQueueWatchdog after 5 min).
+   */
+  async waitForIdle(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.isProcessing) {
+      if (Date.now() >= deadline) {
+        console.warn(`🛑 Send still in flight after ${timeoutMs / 1000}s — stopping anyway`);
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return true;
+  }
+
+  /**
    * Process a single message from the queue
    */
   private async processMessage(message: QueueMessage): Promise<void> {
+    // v07: stopping — leave it PENDING for the next wake.
+    if (this.stopping) {
+      console.log(`🛑 Stopping — leaving ${message.id} PENDING for the next wake`);
+      return;
+    }
+
     // Skip if already being processed
     if (this.isProcessing) {
       console.log(`⏳ Queue busy, will process ${message.id} later`);
@@ -121,7 +164,7 @@ export class QueueProcessor {
       try {
         await docRef.update({
           status: 'FAILED',
-          error: `EXPIRED: queued ${ageH}h ago, older than ${this.MAX_AGE_MS / 3600000}h limit (worker dormant between race windows) — not sent`,
+          error: `EXPIRED: queued ${ageH}h ago, older than ${this.MAX_AGE_MS / 3600000}h limit (worker could not start in time) — not sent`,
           processedAt: Timestamp.now(),
         });
         console.warn(`⌛ Message ${message.id} expired (${ageH}h old) — marked FAILED, not sent`);
@@ -182,10 +225,18 @@ export class QueueProcessor {
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      const retryCount = (message.retryCount || 0) + 1;
 
       console.error(`❌ Failed to process message ${message.id}:`, errorMessage);
 
+      // v07 review fix: a failure caused by our own shutdown (socket closed under the send) is not a
+      // real attempt — put it back PENDING without spending a retry, for the next wake to send.
+      if (this.stopping) {
+        await docRef.update({ status: 'PENDING', error: `Deferred by worker shutdown: ${errorMessage}` });
+        console.log(`🛑 ${message.id} back to PENDING (shutdown), retry not counted`);
+        return;
+      }
+
+      const retryCount = (message.retryCount || 0) + 1;
       if (retryCount < this.MAX_RETRIES) {
         // Mark for retry
         await docRef.update({

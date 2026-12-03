@@ -1,6 +1,10 @@
-// GUID: WHATSAPP_WORKER_INDEX-000-v05
+// GUID: WHATSAPP_WORKER_INDEX-000-v06
 // v04 (2.2.7, 2026-10-12, COST-CONTAINER-001): worker runs only inside race windows — see ../scale-schedule.js.
 // v05 (2.2.8, 2026-10-26, SEC-DEPS-2026-10): Node 22 base image (Node 20 EOL) + dependency security patch; no logic change.
+// v06 (2.2.9, 2026-12-03, COST-OPEX-MIN-001 step 3): wake on demand — no race windows; the replica
+//     starts on a request and scales to zero after the cooldown, so SIGTERM now arrives after every
+//     wake. The signal handlers run an ordered graceful stop (see gracefulShutdown) instead of exiting
+//     at once, so the in-flight send finishes and the auth state is synced before the socket closes.
 import 'dotenv/config';
 import crypto from 'crypto';
 import express, { Request, Response } from 'express';
@@ -13,7 +17,7 @@ const PORT = process.env.PORT || 3000;
 
 // Worker version — bump on every worker change; surfaced on /health for post-deploy verification
 // (the container has no About page). Keep in sync with whatsapp-worker/package.json.
-const WORKER_VERSION = '2.2.8';
+const WORKER_VERSION = '2.2.9';
 
 // Add JSON body parser for webhook
 app.use(express.json());
@@ -297,18 +301,49 @@ async function main() {
   console.log('='.repeat(50));
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  console.log('🛑 Received SIGTERM, shutting down gracefully...');
-  queueProcessor?.stopListening();
-  process.exit(0);
-});
+// GUID: WHATSAPP_WORKER_INDEX-001-v01
+// [Intent] COST-OPEX-MIN-001 step 3: ordered graceful stop on SIGTERM/SIGINT. Container Apps sends
+//          SIGTERM when it scales the replica to zero (after every wake now) and kills it 30 s later
+//          (default terminationGracePeriodSeconds). Order: (1) stop taking queue work, (2) wait up to
+//          15 s for the send in hand, (3) close the WhatsApp socket without logout, flush creds and
+//          run the final auth sync, (4) exit. A 25 s budget timer forces the exit if any step hangs.
+// [Inbound Trigger] SIGTERM from the Container Apps scaler; SIGINT on a local Ctrl+C.
+// [Downstream Impact] whatsapp_status/current ends as status 'shutdown' (read by the admin health
+//                     route as "asleep"). A send cut off by the budget stays PROCESSING and is
+//                     reverted to PENDING by whatsAppQueueWatchdog after 5 min.
+const SHUTDOWN_BUDGET_MS = 25_000;
+const SEND_DRAIN_MS = 15_000;
+let shuttingDown = false;
 
-process.on('SIGINT', () => {
-  console.log('🛑 Received SIGINT, shutting down gracefully...');
-  queueProcessor?.stopListening();
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`🛑 Received ${signal}, shutting down gracefully...`);
+  const force = setTimeout(() => {
+    console.error(`🛑 Graceful shutdown exceeded ${SHUTDOWN_BUDGET_MS / 1000}s — forcing exit`);
+    process.exit(1);
+  }, SHUTDOWN_BUDGET_MS);
+  force.unref();
+  try {
+    // Review fix: no reconnect from this moment on (a 'close' during the drain must not start a
+    // reconnect storm against a replacement replica); the socket stays open for the send in hand.
+    whatsappClient?.markStopping();
+    if (queueProcessor) {
+      queueProcessor.beginShutdown();
+      await queueProcessor.waitForIdle(SEND_DRAIN_MS);
+    }
+    if (whatsappClient) {
+      await whatsappClient.shutdown(signal);
+    }
+    console.log('🛑 Shutdown complete');
+  } catch (err: any) {
+    console.error('🛑 Error during graceful shutdown:', err?.message || err);
+  }
   process.exit(0);
-});
+}
+
+process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
+process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
 
 // Start the application
 main().catch((error) => {

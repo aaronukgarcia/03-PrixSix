@@ -1,5 +1,24 @@
-// GUID: AZURE_STORE-000-v05
+// GUID: AZURE_STORE-000-v06
 // [Intent] Azure Blob Storage adapter for Baileys auth state persistence.
+//          v06 (2026-12-03, COST-OPEX-MIN-001 step 3, hostile-review fixes): the worker now stops after
+//          every wake, so the final sync on shutdown runs often and must be safe:
+//          (1) restoreFromBlob retries 3 times (2 s, 5 s backoff) and returns 'restored' | 'empty' |
+//              'failed'. On 'failed' uploadsDisabled is sticky (no upload, prune or blob clear for the
+//              life of the process) and the client refuses to connect (second review D5): a partial
+//              restore would otherwise run on fresh unpaired creds (creds.json missing) and overwrite
+//              the paired session in blob, or on divergent keys (creds.json present, sessions missing)
+//              that could not be saved. Container Apps restarts the container, which retries. The
+//              container check (ensureContainer) is part of each attempt (third review #5).
+//              clearForLogout() blocks uploads the same way after WhatsApp logs the device out (second
+//              review D1, third review #6): it blocks new syncs, waits for one in flight, then clears.
+//          (2) stopSync() waits for an in-flight sync AND its queued follow-up, then runs one more
+//              sync that starts after every write we know of, and returns whether that sync completed
+//              (third review #3; runSync records lastSyncOk). v05 awaited only the in-flight run and
+//              left the follow-up to be killed by process.exit.
+//          (3) a .json file that does not parse is NOT uploaded (Baileys writes in place without an
+//              atomic rename, and this sync reads without its file mutex, so it can catch a file
+//              half-written). The blob keeps the previous good copy; the file still counts as seen so
+//              it is not pruned.
 //          Downloads auth files from blob on init, syncs back periodically and on creds.update.
 //          Replaces the whatsapp-web.js RemoteAuth zip-based approach with per-file blob storage.
 //          v05 (2026-09-11, COST-BLOB-001): INCREMENTAL sync. v04 re-uploaded EVERY auth file
@@ -41,6 +60,14 @@ export class AzureBlobAuthStore {
   private syncInFlight: Promise<void> | null = null;
   private syncQueued = false;
 
+  // v06: set when restoreFromBlob() fails part-way. While true, nothing is uploaded or pruned.
+  private uploadsDisabled = false;
+  private uploadsDisabledLogged = false;
+  // Third review: set when the restore failed (the local dir may be partial); clearForLogout keeps the blob then.
+  private restoreFailed = false;
+  // Third review (#3): outcome of the most recent runSync, so the shutdown sync can report a failure.
+  private lastSyncOk: boolean | null = null;
+
   constructor(connectionString: string, localAuthDir: string, containerName?: string) {
     // SECURITY: Validate connection string format (WHATSAPP-003)
     if (!connectionString.includes('AccountName=') || !connectionString.includes('AccountKey=')) {
@@ -76,41 +103,85 @@ export class AzureBlobAuthStore {
    * Returns true if any files were restored, false if starting fresh.
    * v05: seeds remoteHashes so the first sync after restore only uploads real changes.
    */
-  async restoreFromBlob(): Promise<boolean> {
-    try {
-      if (!fs.existsSync(this.localAuthDir)) {
-        fs.mkdirSync(this.localAuthDir, { recursive: true });
-      }
-
-      let fileCount = 0;
-      for await (const blob of this.containerClient.listBlobsFlat({ prefix: `${BLOB_PREFIX}/` })) {
-        const blobClient = this.containerClient.getBlobClient(blob.name);
-        const fileName = blob.name.replace(`${BLOB_PREFIX}/`, '');
-        const localPath = path.join(this.localAuthDir, fileName);
-
-        const dir = path.dirname(localPath);
-        if (!fs.existsSync(dir)) {
-          fs.mkdirSync(dir, { recursive: true });
+  /**
+   * v06: restore with retries. 'restored' = files downloaded; 'empty' = the blob holds no session
+   * (first pairing, or cleared after a logout); 'failed' = every attempt threw, so the local auth dir
+   * may be partial. On 'failed' uploads stay disabled for the life of the process and the caller must
+   * NOT connect (review D5: a partial restore usually still has creds.json, so Baileys would connect
+   * on divergent keys that nothing could save).
+   */
+  async restoreFromBlob(attempts = 3, backoffMs = [2000, 5000]): Promise<'restored' | 'empty' | 'failed'> {
+    let lastError = '';
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        // Third review (#5): the container check is part of each attempt, so one blob blip here retries too.
+        await this.ensureContainer();
+        const count = await this.restoreOnce();
+        if (count > 0) {
+          console.log(`☁️ Restored ${count} auth files from Azure Blob Storage${attempt > 1 ? ` (attempt ${attempt})` : ''}`);
+          return 'restored';
         }
-
-        const downloadResponse = await blobClient.download(0);
-        const body = await streamToBuffer(downloadResponse.readableStreamBody!);
-        fs.writeFileSync(localPath, body);
-        this.remoteHashes.set(fileName, sha256(body));
-        fileCount++;
-      }
-
-      if (fileCount > 0) {
-        console.log(`☁️ Restored ${fileCount} auth files from Azure Blob Storage`);
-        return true;
-      } else {
         console.log('☁️ No existing auth files in Azure — starting fresh (QR scan required)');
-        return false;
+        return 'empty';
+      } catch (error: any) {
+        lastError = error?.message || String(error);
+        console.error(`☁️ Restore attempt ${attempt}/${attempts} failed: ${lastError}`);
+        if (attempt < attempts) {
+          await new Promise((resolve) => setTimeout(resolve, backoffMs[Math.min(attempt - 1, backoffMs.length - 1)]));
+        }
       }
-    } catch (error: any) {
-      console.error('☁️ Failed to restore auth from Azure:', error.message);
-      return false;
     }
+    // Sticky: the local auth dir may now be partial (or empty), so never write it back.
+    this.uploadsDisabled = true;
+    this.restoreFailed = true;
+    console.error(`☁️ Failed to restore auth from Azure after ${attempts} attempts — uploads DISABLED for this process so the paired session in blob is not overwritten: ${lastError}`);
+    return 'failed';
+  }
+
+  /** One restore pass; throws on any blob error. Returns the number of files downloaded. */
+  private async restoreOnce(): Promise<number> {
+    this.remoteHashes.clear();
+    if (!fs.existsSync(this.localAuthDir)) {
+      fs.mkdirSync(this.localAuthDir, { recursive: true });
+    }
+
+    let fileCount = 0;
+    for await (const blob of this.containerClient.listBlobsFlat({ prefix: `${BLOB_PREFIX}/` })) {
+      const blobClient = this.containerClient.getBlobClient(blob.name);
+      const fileName = blob.name.replace(`${BLOB_PREFIX}/`, '');
+      const localPath = path.join(this.localAuthDir, fileName);
+
+      const dir = path.dirname(localPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+
+      const downloadResponse = await blobClient.download(0);
+      const body = await streamToBuffer(downloadResponse.readableStreamBody!);
+      fs.writeFileSync(localPath, body);
+      this.remoteHashes.set(fileName, sha256(body));
+      fileCount++;
+    }
+
+    return fileCount;
+  }
+
+  /** v06: true when a restore failed (or uploads were disabled) and this process must not write auth state back. */
+  isUploadDisabled(): boolean {
+    return this.uploadsDisabled;
+  }
+
+  /**
+   * v06 (review D1): stop every sync and block every later upload, prune and clear for the life of
+   * the process. Used by clearForLogout() after WhatsApp logs the device out: without it the periodic
+   * sync or the shutdown sync would upload the revoked session straight back over the cleared blob,
+   * leaving every later wake stuck on a 401 with no QR.
+   */
+  disableUploads(reason: string): void {
+    this.stopTimers();
+    this.uploadsDisabled = true;
+    this.uploadsDisabledLogged = true;
+    console.warn(`☁️ Auth uploads disabled for this process: ${reason}`);
   }
 
   /**
@@ -148,6 +219,16 @@ export class AzureBlobAuthStore {
   }
 
   private async runSync(): Promise<void> {
+    // Fourth review #1: pessimistic until a full pass completes, so an early return or a skipped
+    // (torn) file never leaves an earlier run's 'ok' behind for stopSync to report.
+    this.lastSyncOk = false;
+    if (this.uploadsDisabled) {
+      if (!this.uploadsDisabledLogged) {
+        console.warn('☁️ Auth sync skipped: restore failed earlier in this process (uploads disabled)');
+        this.uploadsDisabledLogged = true;
+      }
+      return;
+    }
     try {
       if (!fs.existsSync(this.localAuthDir)) return;
 
@@ -156,6 +237,7 @@ export class AzureBlobAuthStore {
       let uploaded = 0;
       let skipped = 0;
       let deleted = 0;
+      let torn = 0;
 
       for (const filePath of files) {
         const relativePath = path.relative(this.localAuthDir, filePath).replace(/\\/g, '/');
@@ -174,6 +256,17 @@ export class AzureBlobAuthStore {
         if (this.remoteHashes.get(relativePath) === hash) {
           skipped++;
           continue;
+        }
+
+        // v06: never upload a half-written JSON file (see header). It stays in `seen`, so its good
+        // blob copy is neither overwritten nor pruned; the next sync retries it.
+        if (relativePath.endsWith('.json')) {
+          try {
+            JSON.parse(content.toString('utf8'));
+          } catch {
+            torn++;
+            continue;
+          }
         }
 
         const blockBlobClient = this.containerClient.getBlockBlobClient(`${BLOB_PREFIX}/${relativePath}`);
@@ -201,10 +294,12 @@ export class AzureBlobAuthStore {
         deleted++;
       }
 
-      if (uploaded > 0 || deleted > 0) {
-        console.log(`☁️ Auth sync: ${uploaded} uploaded, ${deleted} pruned, ${skipped} unchanged`);
+      this.lastSyncOk = torn === 0;
+      if (uploaded > 0 || deleted > 0 || torn > 0) {
+        console.log(`☁️ Auth sync: ${uploaded} uploaded, ${deleted} pruned, ${skipped} unchanged${torn ? `, ${torn} skipped as unparseable (mid-write)` : ''}`);
       }
     } catch (error: any) {
+      this.lastSyncOk = false;
       console.error('☁️ Failed to sync auth to Azure:', error.message);
     }
   }
@@ -220,9 +315,10 @@ export class AzureBlobAuthStore {
   }
 
   /**
-   * Stop periodic sync and do one final sync
+   * v06: stop the periodic and debounced syncs WITHOUT a final upload (used when the session is not
+   * paired, or a restore failed, so nothing local should be written back).
    */
-  async stopSync(): Promise<void> {
+  stopTimers(): void {
     if (this.syncInterval) {
       clearInterval(this.syncInterval);
       this.syncInterval = null;
@@ -231,21 +327,45 @@ export class AzureBlobAuthStore {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    await this.syncToBlob();
   }
 
   /**
-   * Delete all auth files from Azure Blob (for logout/reset)
+   * Stop periodic sync and do one final sync.
+   * v06: wait out any in-flight sync and its queued follow-up first, then run one more sync that
+   * starts after every local write we know of, and wait for that too (and any follow-up it queues).
    */
-  async clearBlob(): Promise<void> {
+  async stopSync(): Promise<boolean> {
+    this.stopTimers();
+    while (this.syncInFlight) await this.syncInFlight;
+    await this.syncToBlob();
+    while (this.syncInFlight) await this.syncInFlight;
+    // Third review (#3): true only if the last sync (the one that ran after every known write) completed.
+    return this.lastSyncOk === true;
+  }
+
+  /**
+   * Third review (#6, replaces clearBlob): WhatsApp has logged the device out. Block every new sync
+   * first, wait for a sync already in flight (it could otherwise re-upload files after they are
+   * deleted), then delete the revoked session from blob. Nothing is uploaded again in this process.
+   * If the restore failed earlier, the logout may be caused by our own partial state, so the remote
+   * session is kept for the next wake to retry (in practice such a process never connects).
+   */
+  async clearForLogout(): Promise<void> {
+    const restoreFailed = this.restoreFailed;
+    this.disableUploads('logged out by WhatsApp');
+    while (this.syncInFlight) await this.syncInFlight;
+    if (restoreFailed) {
+      console.warn('☁️ Logout: restore failed in this process, remote session kept for the next wake');
+      return;
+    }
     try {
       for await (const blob of this.containerClient.listBlobsFlat({ prefix: `${BLOB_PREFIX}/` })) {
         await this.containerClient.deleteBlob(blob.name);
       }
       this.remoteHashes.clear();
-      console.log('☁️ Cleared all auth files from Azure Blob');
+      console.log('☁️ Cleared all auth files from Azure Blob (logged out)');
     } catch (error: any) {
-      console.error('☁️ Failed to clear Azure auth:', error.message);
+      console.error('☁️ Failed to clear Azure auth after logout:', error.message);
     }
   }
 

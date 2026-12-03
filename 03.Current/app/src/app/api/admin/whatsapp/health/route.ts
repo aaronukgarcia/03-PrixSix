@@ -1,4 +1,16 @@
-// GUID: API_ADMIN_WHATSAPP_HEALTH-000-v04
+// GUID: API_ADMIN_WHATSAPP_HEALTH-000-v05
+// @COST COST-OPEX-MIN-001 step 3 (v05, Aaron 2026-12-03, "wake on demand"): there are no race windows
+//   any more; the worker starts on a request and scales to zero minutes later. The route NEVER
+//   contacts the worker: any request restarts its scale-in cooldown, so the panel's 30-second probe
+//   would wake an asleep worker and keep an awake one up while the panel is open (hostile review D2).
+//   Health comes from Firestore alone, via lib/worker-window.ts: the worker's status doc
+//   (whatsapp_status/current) and the queue watchdog (admin_configuration/whatsAppQueueWatchdogStatus).
+//   States: 'awake' (healthy:true, connected), 'starting' (healthy:false, amber, a wake in progress,
+//   not logged), 'asleep' (healthy:null, grey, last run stopped cleanly and the queue is clean, not
+//   logged), 'attention' (healthy:false, amber: never connected, QR re-pair, restore failed, crash
+//   without a clean stop, unhealthy status, or a queue concern). An attention concern writes error_logs
+//   only when it appears or changes, and daily while it lasts (de-dup record
+//   admin_configuration/whatsAppHealthConcern, review D3), not on every poll.
 // @COST COST-PROBE-001 (v04, Aaron 2026-10-14): outside a race window (see lib/worker-window.ts,
 //   lock-step with whatsapp-worker/scale-schedule.js) the route returns state:'scheduled_off'
 //   WITHOUT contacting the worker. Container Apps ingress scales from zero on any request, so the
@@ -8,28 +20,33 @@
 //   configured, worker HTTP error, worker unreachable) now writes a registry-shaped error_logs
 //   entry via logError, awaited before the response. The amber "sleeping" cold-start state
 //   (healthy:null) is degraded-by-design and does NOT log; caller 401/403 do NOT log.
+//   (v05: the worker HTTP and network paths are gone with the probe; 'not configured' still logs.)
 //   NOTE: the app registry has no WhatsApp-specific key (PX-34xx live only in the functions
 //   mirror), so NETWORK_ERROR (PX-9002, "Server unreachable") is the closest GR#7 key here.
 // @SECURITY_FIX: Added isAdmin Firestore check to prevent non-admin users from probing internal WhatsApp worker URL and diagnostics (GEMINI-AUDIT-124).
-// [Intent] Health check endpoint for WhatsApp Worker interface. Returns connectivity status
-//          and basic diagnostics without making actual WhatsApp API calls. Admin-only.
+// [Intent] Health check endpoint for WhatsApp Worker interface. Returns the worker's state as
+//          recorded in Firestore, without contacting the worker or WhatsApp. Admin-only.
 // [Inbound Trigger] GET request from InterfaceHealthMonitor component (auto-refresh every 30s).
-// [Downstream Impact] Read-only health check - no state changes. Returns worker URL reachability.
+// [Downstream Impact] Reads two status docs; writes only the de-dup record
+//                     admin_configuration/whatsAppHealthConcern and, on a new concern, error_logs.
 
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuthToken, generateCorrelationId, getFirebaseAdmin, logError } from '@/lib/firebase-admin';
 import { ERRORS } from '@/lib/error-registry';
-import { getWorkerWindow } from '@/lib/worker-window';
+import { getWorkerPresence, getQueueConcern, classifyWorkerHealth, concernLogDecision } from '@/lib/worker-window';
 
 export const dynamic = 'force-dynamic';
 
-// GUID: API_ADMIN_WHATSAPP_HEALTH-001-v05
-// @COST COST-PROBE-001 (v05): race-window gate before the worker fetch — see file header.
+// GUID: API_ADMIN_WHATSAPP_HEALTH-001-v06
+// @COST COST-OPEX-MIN-001 (v06): no worker fetch at all; classifyWorkerHealth() over the worker status
+//   doc and the queue watchdog, concern logging de-duplicated by concernLogDecision() — see file header.
+// @COST COST-PROBE-001 (v05): race-window gate before the worker fetch (superseded by v06).
 // @SECURITY_FIX: Added isAdmin Firestore check after token verification (GEMINI-AUDIT-124).
 //   Previously any authenticated user could probe the internal WhatsApp worker URL.
-// [Intent] GET handler that checks WhatsApp worker connectivity by fetching the /health endpoint.
+// [Intent] GET handler that reports WhatsApp worker health from Firestore (states awake, starting,
+//          asleep, attention) without contacting the worker.
 // [Inbound Trigger] GET /api/admin/whatsapp/health with Authorization header from admin user.
-// [Downstream Impact] Returns JSON with healthy status, response time, and worker URL. Admin-only.
+// [Downstream Impact] Returns JSON { healthy, state, error, details }. Admin-only.
 export async function GET(request: NextRequest) {
     const correlationId = generateCorrelationId();
 
@@ -81,112 +98,79 @@ export async function GET(request: NextRequest) {
             });
         }
 
-        // COST-PROBE-001: do not wake a scale-to-zero worker that is scheduled off. Derived from
-        // the race calendar, same rule as the KEDA cron schedule on the container app.
-        const window = getWorkerWindow();
-        if (!window.inWindow) {
-            const next = window.next;
-            return NextResponse.json({
-                healthy: null,
-                state: 'scheduled_off',
-                error: next
-                    ? `Worker scheduled off until ${next.start.toISOString().slice(0, 10)} 00:00Z (${next.name}) — not probed`
-                    : 'Worker scheduled off — no further race windows this season — not probed',
-                details: {
-                    configured: true,
-                    workerUrl,
-                    probed: false,
-                    nextWindow: next ? { name: next.name, start: next.start.toISOString(), end: next.end.toISOString() } : null,
-                },
-            });
-        }
+        // COST-OPEX-MIN-001 / COST-PROBE-001 (hostile review D2): the worker is NEVER contacted from
+        // here. Any request restarts its scale-in cooldown, so a 30-second probe would wake an asleep
+        // worker and keep an awake one running for as long as the panel is open. Health comes from the
+        // worker's own status doc and the queue watchdog (lib/worker-window.ts).
+        const [statusSnap, watchdogSnap] = await Promise.all([
+            db.collection('whatsapp_status').doc('current').get(),
+            db.collection('admin_configuration').doc('whatsAppQueueWatchdogStatus').get(),
+        ]);
+        const presence = getWorkerPresence(statusSnap.exists ? statusSnap.data() : null);
+        const health = classifyWorkerHealth(presence, getQueueConcern(watchdogSnap.exists ? watchdogSnap.data() : null));
+        const seen = presence.lastSeen ? presence.lastSeen.toISOString().slice(0, 16).replace('T', ' ') + 'Z' : 'never';
+        const concernTexts = health.concerns.map((c) => c.text);
 
-        // Try to reach the worker health endpoint
-        const startTime = performance.now();
+        // HEALTH-ERRORS-001 / review D3: log a concern when it appears or changes (and daily while it
+        // lasts), not on every 30-second poll. The transaction stops two open tabs double-logging.
+        let decision: 'log' | 'clear' | 'none';
         try {
-            const healthUrl = new URL('/health', workerUrl).toString();
-            const res = await fetch(healthUrl, {
-                signal: AbortSignal.timeout(10000), // 10s — worker is a scale-to-zero Azure Container App; 5s was too tight for cold starts (~3-5s), causing false "timeout" health failures
+            const concernRef = db.collection('admin_configuration').doc('whatsAppHealthConcern');
+            decision = await db.runTransaction(async (tx) => {
+                const snap = await tx.get(concernRef);
+                // health.transient: a wake in progress never changes the record (third review #1).
+                const d = concernLogDecision(snap.exists ? snap.data() : null, health.concernKey, new Date(), health.transient);
+                if (d === 'log') tx.set(concernRef, { key: health.concernKey, loggedAt: new Date(), correlationId });
+                if (d === 'clear') tx.set(concernRef, { key: null, clearedAt: new Date() }, { merge: true });
+                return d;
             });
-
-            const endTime = performance.now();
-            const responseTime = Math.round(endTime - startTime);
-
-            if (res.ok) {
-                const data = await res.json().catch(() => ({}));
-                return NextResponse.json({
-                    healthy: true,
-                    details: {
-                        configured: true,
-                        workerUrl,
-                        responseTime,
-                        statusCode: res.status,
-                        workerData: data,
-                    },
-                });
-            } else {
-                // HEALTH-ERRORS-001: unhealthy (worker HTTP error) — registry error to error_logs.
-                await logError({
-                    correlationId,
-                    error: new Error(`[${ERRORS.NETWORK_ERROR.code}] WhatsApp health probe: worker returned HTTP ${res.status}`),
-                    context: {
-                        route: '/api/admin/whatsapp/health',
-                        action: 'health_probe',
-                        additionalInfo: { errorKey: ERRORS.NETWORK_ERROR.key, phase: 'worker-http', httpStatus: res.status },
-                    },
-                });
-                return NextResponse.json({
-                    healthy: false,
-                    error: `Worker returned HTTP ${res.status}`,
-                    details: {
-                        configured: true,
-                        workerUrl,
-                        responseTime,
-                        statusCode: res.status,
-                    },
-                });
-            }
-        } catch (fetchError) {
-            // @COLD_START (v3.1.19): The worker is a scale-to-zero Azure Container App. A true cold
-            //   start (container schedule + Node boot + whatsapp-web.js/puppeteer init) takes longer
-            //   than the 10s probe budget, so AbortSignal.timeout throws a 'TimeoutError'. That is NOT
-            //   an outage — the worker is merely asleep and the first real message will wake it.
-            //   Report a distinct amber "sleeping" state (healthy: null) rather than a red failure.
-            const name = (fetchError as any)?.name;
-            const isTimeout = name === 'TimeoutError' || name === 'AbortError';
-            if (isTimeout) {
-                return NextResponse.json({
-                    healthy: null,
-                    state: 'sleeping',
-                    error: 'Worker asleep (scale-to-zero) — first message will wake it (~15-30s)',
-                    details: {
-                        configured: true,
-                        workerUrl,
-                        reason: 'cold-start-timeout',
-                        timeoutMs: 10000,
-                    },
-                });
-            }
-            // HEALTH-ERRORS-001: unhealthy (non-timeout network failure — DNS/TLS/refused).
-            // The timeout path above returned "sleeping" (degraded-by-design) WITHOUT logging.
+        } catch (dedupeError: any) {
+            // GR#17: never silent. If the de-dup record cannot be read or written, log the concern anyway.
+            console.error(`[whatsapp/health ${correlationId}] concern de-dup failed:`, dedupeError?.message || dedupeError);
+            decision = health.concernKey ? 'log' : 'none';
+        }
+        if (decision === 'log') {
             await logError({
                 correlationId,
-                error: new Error(`[${ERRORS.NETWORK_ERROR.code}] WhatsApp health probe: worker unreachable: ${fetchError instanceof Error ? fetchError.message : String(fetchError)}`),
+                error: new Error(`[${ERRORS.NETWORK_ERROR.code}] WhatsApp health: worker needs attention: ${concernTexts.join('; ')}`),
                 context: {
                     route: '/api/admin/whatsapp/health',
                     action: 'health_probe',
-                    additionalInfo: { errorKey: ERRORS.NETWORK_ERROR.key, phase: 'worker-network' },
-                },
-            });
-            return NextResponse.json({
-                healthy: false,
-                error: fetchError instanceof Error ? fetchError.message : 'Worker unreachable',
-                details: {
-                    configured: true,
-                    workerUrl,
+                    additionalInfo: {
+                        errorKey: ERRORS.NETWORK_ERROR.key,
+                        phase: 'presence',
+                        concernKey: health.concernKey,
+                        lastStatus: presence.lastStatus,
+                        reason: presence.reason,
+                    },
                 },
             });
         }
+
+        const statusText = presence.lastStatus ?? 'unknown';
+        const error =
+            health.state === 'attention'
+                ? `Worker needs attention: ${concernTexts.join('; ')} (last seen ${seen}) — not probed`
+                : health.state === 'starting'
+                    ? `Worker starting (status ${statusText}, last seen ${seen}) — not probed`
+                    : health.state === 'asleep'
+                        ? `Worker asleep — wakes on demand when a message is queued (last seen ${seen}, last status ${statusText}) — not probed`
+                        : null;
+        return NextResponse.json({
+            healthy: health.healthy,
+            state: health.state,
+            error,
+            details: {
+                configured: true,
+                workerUrl,
+                probed: false,
+                lastStatus: presence.lastStatus,
+                lastSeen: presence.lastSeen ? presence.lastSeen.toISOString() : null,
+                reason: presence.reason,
+                concerns: concernTexts,
+            },
+            ...(health.state === 'attention' ? { correlationId } : {}),
+        });
 
     } catch (error: any) {
         // HEALTH-ERRORS-001: the probe itself crashed — monitoring is blind; registry error.
