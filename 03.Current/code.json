@@ -1,7 +1,7 @@
 {
   "module": "Prix Six Application",
   "generated": "2026-08-23",
-  "total_guids": 2303,
+  "total_guids": 2325,
   "variables": [
     {
       "name": "ADMIN_CHALLENGE_RATE_LIMITS",
@@ -17417,39 +17417,58 @@
       "guid": "BACKUP_FUNCTIONS-020",
       "version": 4,
       "logic_category": "ORCHESTRATION",
-      "description": "runRecoveryTest scheduled Cloud Function (04:00 UTC Sundays). Imports the latest backup into a disposable recovery project, verifies critical documents exist, cleans up, and writes smoke test result to status doc.",
+      "description": "runRecoveryTest scheduled Cloud Function (04:00 UTC Sundays). v04 (v3.26.6, BUG-RECOVERY-DRILL-001): starts the restore drill (startRecoveryDrill: import of the latest backup into prix6-recovery-test) and returns in seconds; no longer waits on the import (the 2026-11-29 run hit the 540 s cap). Verification and cleanup are driven by cleanupRecoveryProject. 512MiB.",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "runRecoveryTest"
       },
       "callChain": {
         "calledBy": [],
-        "calls": []
+        "calls": [
+          "BACKUP_FUNCTIONS-021",
+          "BACKUP_FUNCTIONS-025",
+          "BACKUP_FUNCTIONS-026"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-05-06T00:00:00Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-021",
-      "version": 3,
-      "logic_category": "VALIDATION",
-      "description": "Reads lastBackupPath from backup_status/latest. Guards against the case where no backup has ever run â€” fails loudly so ops investigates rather than silently skipping the smoke test.",
+      "version": 4,
+      "logic_category": "ORCHESTRATION",
+      "description": "startRecoveryDrill: advances an unfinished drill first and refuses (FAILED recorded for scheduled runs only) if it is still not idle; validates lastBackupPath (gs://prix6-backups/); proves prix6-recovery-test empty (listCollections) before importing. A project still holding data is emptied first (pre-clean cleanup claim with thenImport, PX-7006 notice) and the import starts once it is proved empty, so verification only sees this backup. A failed emptiness check refuses with FAILED.",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "startRecoveryDrill"
       },
       "callChain": {
-        "calledBy": [],
-        "calls": []
+        "calledBy": [
+          "BACKUP_FUNCTIONS-020",
+          "BACKUP_FUNCTIONS-040"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-035",
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-037",
+          "BACKUP_FUNCTIONS-047",
+          "BACKUP_FUNCTIONS-024",
+          "BACKUP_FUNCTIONS-052",
+          "BACKUP_FUNCTIONS-025",
+          "BACKUP_FUNCTIONS-032"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-022",
-      "version": 4,
+      "version": 5,
       "logic_category": "ORCHESTRATION",
-      "description": "Imports the Firestore export into the recovery project via FirestoreAdminClient.importDocuments() (v1 admin API). Must use the admin client, not the data client. Recovery project is ephemeral and cleaned up after verification.",
+      "description": "REMOVED v3.26.6 (BUG-RECOVERY-DRILL-001): the inline import into the recovery project is now startRecoveryImport (BACKUP_FUNCTIONS-052), which starts the import LRO without waiting on it.",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js"
@@ -17459,77 +17478,98 @@
         "calls": []
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-023",
-      "version": 4,
+      "version": 5,
       "logic_category": "VALIDATION",
-      "description": "Smoke test verification using the regular Firestore data client (not admin client â€” data reads use collection/doc/get). Checks system_status/heartbeat exists AND users collection has at least one document. Both failing = backup is empty or corrupt.",
+      "description": "verifyRecoveryImport: re-validates the backup path, then checks system_status/heartbeat or users in prix6-recovery-test (both missing = FAILED); Auth export and Storage prefix checks are non-fatal (PX-7003 / PX-7010). The import always starts on a project proved empty, so what it finds came from this backup.",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "verifyRecoveryImport"
       },
       "callChain": {
-        "calledBy": [],
-        "calls": []
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-024",
-      "version": 4,
+      "version": 6,
       "logic_category": "ORCHESTRATION",
-      "description": "Post-verification cleanup: deletes all data in the recovery project Firestore. Non-fatal â€” cleanup failure is logged but does not fail the smoke test because the primary goal (verification) has already succeeded.",
+      "description": "startRecoveryCleanup: empties prix6-recovery-test with a server-side Firestore bulkDeleteDocuments LRO (all collection groups, all namespaces). Only the API call is treated as the start: a failed call records FAILED (PX-7006) and moves startAfter by CLEANUP_RETRY_DELAY; once it succeeded, recordDrillOperation records the operation and attempt number (an unrecordable operation is logged as untracked). Replaces the client-side recursiveDelete killed at 540 s on 2026-11-29.",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "startRecoveryCleanup"
       },
       "callChain": {
-        "calledBy": [],
-        "calls": []
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-021"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-034",
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-045",
+          "BACKUP_FUNCTIONS-053"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:51:20.724Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-025",
-      "version": 4,
+      "version": 6,
       "logic_category": "ORCHESTRATION",
-      "description": "Writes SUCCESS smoke test status to backup_status/latest and emits SMOKE_TEST_COMPLETE structured log with verification results.",
+      "description": "recordSmokeResult: the one writer of the smoke result. SUCCESS: backup_status/latest smoke fields + backup_history (doc id = drill correlationId). FAILED: the same plus error_logs PX-7004 (Aaron rule 2026-07-26). Used by every drill path (verified, import failed or timed out, start refused, crash).",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "recordSmokeResult"
       },
       "callChain": {
-        "calledBy": [],
-        "calls": []
+        "calledBy": [
+          "BACKUP_FUNCTIONS-046",
+          "BACKUP_FUNCTIONS-021",
+          "BACKUP_FUNCTIONS-020",
+          "BACKUP_FUNCTIONS-040"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-026",
-      "version": 3,
+      "version": 4,
       "logic_category": "RECOVERY",
-      "description": "Error handler for runRecoveryTest. Writes FAILED status to backup_status/latest with the error message, then re-throws.",
+      "description": "runRecoveryTest catch: an unexpected crash still lands as a FAILED smoke result (status, history, error_logs) before the invocation is rethrown as failed.",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "runRecoveryTest"
       },
       "callChain": {
-        "calledBy": [],
-        "calls": []
+        "calledBy": [
+          "BACKUP_FUNCTIONS-020"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-025"
+        ]
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-030",
-      "version": 4,
+      "version": 5,
       "logic_category": "ORCHESTRATION",
-      "description": "deleteAllCollections: enumerates all top-level collections in recovery Firestore and batch-deletes every document. Errors are caught and logged (non-fatal by design â€” next import overwrites anyway).",
+      "description": "REMOVED v3.26.6 (BUG-RECOVERY-DRILL-001): deleteAllCollections (client-side recursiveDelete of the recovery project) was killed at the 540 s cap on 2026-11-29 with 38,635 docs left. Replaced by startRecoveryCleanup (BACKUP_FUNCTIONS-024). GR#18 audit: no callers remain.",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js"
@@ -17539,13 +17579,13 @@
         "calls": []
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-031",
       "version": 4,
       "logic_category": "ORCHESTRATION",
-      "description": "deleteCollection: batch-deletes all documents in a single collection using batches of 500 (Firestore maximum). Loops until collection is empty. Does not recurse into subcollections.",
+      "description": "REMOVED v3.12.2 (BUG-SMOKE-001): deleteCollection (limit(500).get() paging downloaded full documents and caused the 2026-07-26 heap OOM). Its replacement deleteAllCollections was itself removed in v3.26.6 (see BACKUP_FUNCTIONS-030).",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js"
@@ -17555,23 +17595,28 @@
         "calls": []
       },
       "created": "2026-02-17T23:27:00.150Z",
-      "lastUpdated": "2026-02-17T23:27:00.150Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-040",
-      "version": 2,
+      "version": 4,
       "logic_category": "ORCHESTRATION",
-      "description": "BACKUP_FUNCTIONS code block BACKUP_FUNCTIONS-040",
+      "description": "manualSmokeTest (onCall, admin only, 1800 s, 512MiB): starts the drill and drives it inline (20 s polls) until idle or 25 min; a failing step is logged and retried (up to 5 in a row), never turned into a FAILED drill. Returns the smoke result when known; otherwise the every-10-minute driver finishes it. Dashboard callable timeout 540 s is shorter than an import (UX-SMOKE-MANUAL-001).",
       "dependencies": [],
       "location": {
-        "filePath": "functions/index.js"
+        "filePath": "functions/index.js",
+        "functionName": "manualSmokeTest"
       },
       "callChain": {
         "calledBy": [],
-        "calls": []
+        "calls": [
+          "BACKUP_FUNCTIONS-021",
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-025"
+        ]
       },
       "created": "2026-01-29T15:39:26Z",
-      "lastUpdated": "2026-06-12T07:00:00Z"
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-050",
@@ -17673,9 +17718,9 @@
     },
     {
       "guid": "BACKUP_FUNCTIONS-060",
-      "version": 4,
+      "version": 5,
       "logic_category": "ORCHESTRATION",
-      "description": "Write smoke test history entry so admins can see all past smoke test runs alongside backups in the history table.",
+      "description": "REMOVED v3.26.6 (BUG-RECOVERY-DRILL-001): the SUCCESS smoke-test history entry is written by recordSmokeResult (BACKUP_FUNCTIONS-025).",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js"
@@ -17685,13 +17730,13 @@
         "calls": []
       },
       "created": "2026-01-29T15:39:26Z",
-      "lastUpdated": "2026-02-17T18:09:29Z"
+      "lastUpdated": "2026-12-04T11:23:25.749Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-061",
-      "version": 3,
+      "version": 4,
       "logic_category": "ORCHESTRATION",
-      "description": "Write smoke test failure history entry for audit trail.",
+      "description": "REMOVED v3.26.6 (BUG-RECOVERY-DRILL-001): the FAILED smoke-test history entry is written by recordSmokeResult (BACKUP_FUNCTIONS-025).",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js"
@@ -17701,7 +17746,7 @@
         "calls": []
       },
       "created": "2026-01-29T15:39:26Z",
-      "lastUpdated": "2026-02-17T18:09:29Z"
+      "lastUpdated": "2026-12-04T11:23:25.749Z"
     },
     {
       "guid": "COMPONENT_APP_SIDEBAR-000",
@@ -40310,37 +40355,41 @@
     },
     {
       "guid": "BACKUP_FUNCTIONS-023A",
-      "version": 1,
-      "logic_category": "ORCHESTRATION",
-      "description": "Verify Auth backup file exists and contains user records. Auth data is critical for account recovery — if backup exists but Auth JSON is missing, the backup is incomplete.",
+      "version": 3,
+      "logic_category": "VALIDATION",
+      "description": "Auth export check inside verifyRecoveryImport: auth/users.json exists and holds user records. Non-fatal; an errored check writes error_logs PX-7003.",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js",
-        "functionName": "authFileExists"
+        "functionName": "verifyRecoveryImport"
       },
       "callChain": {
-        "calledBy": [],
+        "calledBy": [
+          "BACKUP_FUNCTIONS-023"
+        ],
         "calls": []
       },
       "created": "2026-03-03T19:10:12.267Z",
-      "lastUpdated": "2026-03-03T19:10:12.267Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_FUNCTIONS-023B",
-      "version": 1,
-      "logic_category": "ORCHESTRATION",
-      "description": "Verify Storage backup exists and contains files. Storage files are user-generated content (profile photos) that cannot be regenerated — critical for complete recovery.",
+      "version": 3,
+      "logic_category": "VALIDATION",
+      "description": "Storage export check inside verifyRecoveryImport: files under <backup>/storage/. Non-fatal; an errored check writes error_logs PX-7010.",
       "dependencies": [],
       "location": {
         "filePath": "functions/index.js",
-        "functionName": "storageFileCount"
+        "functionName": "verifyRecoveryImport"
       },
       "callChain": {
-        "calledBy": [],
+        "calledBy": [
+          "BACKUP_FUNCTIONS-023"
+        ],
         "calls": []
       },
       "created": "2026-03-03T19:10:12.267Z",
-      "lastUpdated": "2026-03-03T19:10:12.267Z"
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
     },
     {
       "guid": "BACKUP_RULES-001",
@@ -58011,6 +58060,453 @@
       },
       "created": "2026-10-26T10:20:10.744Z",
       "lastUpdated": "2026-10-26T10:20:10.744Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-033",
+      "version": 2,
+      "logic_category": "ORCHESTRATION",
+      "description": "cleanupRecoveryProject: the restore-drill driver, every 10 minutes every day (*/10 * * * *), so a manual drill or a retry due after Sunday morning finishes within minutes instead of waiting a week. One advanceRecoveryDrill step per run; idle runs read one doc. A crash writes PX-7006 and rethrows. Export name kept so the scheduler job is updated, not recreated.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "cleanupRecoveryProject"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-032"
+        ]
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-034",
+      "version": 1,
+      "logic_category": "CONFIGURATION",
+      "description": "recoveryAdminClient: FirestoreAdminClient bound to RECOVERY_PROJECT (import, bulk delete, LRO status). closeAdminClient releases its gRPC channels: the client close() only closes the operations client when the main stub was started, and the status and cancel calls never start it (google-gax 5, read from source).",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recoveryAdminClient"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-035",
+      "version": 1,
+      "logic_category": "DATA_ACCESS",
+      "description": "readDrillState: backup_status/latest and its recoveryDrill map (null when the drill never ran).",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "readDrillState"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-036",
+      "version": 1,
+      "logic_category": "DATA_ACCESS",
+      "description": "casDrillState: compare-and-set on backup_status/latest.recoveryDrill in a transaction (phase, operation, since must still match); mergeFields replaces the whole map and leaves other status fields alone. Returns true only for the invocation that won the transition.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "casDrillState"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": [
+          "RECOVERY_DRILL_STATE-004"
+        ]
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-037",
+      "version": 1,
+      "logic_category": "ORCHESTRATION",
+      "description": "idleDrill / importClaim / cleanupClaim: build the next drill state. cleanupClaim carries verifyOutcome, smokeRecorded, cleanupAttempts, startAfter (when the driver may start the bulk delete), awaitOperation (a cancelled import that must stop first) and thenImport (pre-clean before an import).",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "idleDrill"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-038",
+      "version": 1,
+      "logic_category": "INTEGRATION",
+      "description": "checkDrillOperation / cancelDrillOperation: LRO status as {done, error} or {checkError}; best-effort cancel (asynchronous: the operation reports done later, so the cleanup after an import timeout awaits it). Both close their admin client channels.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "checkDrillOperation"
+      },
+      "callChain": {
+        "calls": [
+          "BACKUP_FUNCTIONS-034"
+        ]
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-039",
+      "version": 1,
+      "logic_category": "ORCHESTRATION",
+      "description": "advanceRecoveryDrill: one compare-and-set step. verify: a verification read that errors is retried on the next run while the import window (3 h) lasts, then FAILED; verify / import-failed then claim cleanup, record the smoke result and start the bulk delete at once (nothing is writing). import-timeout: claim cleanup that awaits the cancelled import, then cancel. start-stale and a failed import request: cleanup after IMPORT_SETTLE. cleanup-start-due moves startAfter so a racing run waits. cleanup-done: prove the project empty (listCollections) before SUCCESS, else retry; a pre-clean that is empty starts the import. cleanup-failed / timeout / give-up: retry up to 3 attempts, then FAILED (owed smoke result written first). Never starts a bulk delete beside an import.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "advanceRecoveryDrill"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-033",
+          "BACKUP_FUNCTIONS-040",
+          "BACKUP_FUNCTIONS-021"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-035",
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-037",
+          "BACKUP_FUNCTIONS-038",
+          "BACKUP_FUNCTIONS-023",
+          "BACKUP_FUNCTIONS-024",
+          "BACKUP_FUNCTIONS-046",
+          "BACKUP_FUNCTIONS-047",
+          "BACKUP_FUNCTIONS-048",
+          "BACKUP_FUNCTIONS-049",
+          "BACKUP_FUNCTIONS-052",
+          "BACKUP_FUNCTIONS-045",
+          "BACKUP_FUNCTIONS-032",
+          "RECOVERY_DRILL_STATE-005"
+        ]
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:51:20.724Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-000",
+      "version": 1,
+      "logic_category": "ORCHESTRATION",
+      "description": "recovery-drill-state.js: pure decision logic for the restore-drill state machine kept in backup_status/latest.recoveryDrill (phases idle, import, cleanup). No I/O, no clock reads. Tests: functions/test/recovery-drill-state.test.js, flow tests in functions/test/recovery-drill-flow.test.js.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-001",
+      "version": 1,
+      "logic_category": "CONFIGURATION",
+      "description": "LIMITS: START_GRACE 15 min, IMPORT_MAX and CLEANUP_MAX 3 h, IMPORT_SETTLE 1 h (wait before deleting after an import we lost track of), AWAIT_IMPORT_MAX 1 h (wait for a cancelled import to stop), CLEANUP_RETRY_DELAY 15 min, MAX_CLEANUP_ATTEMPTS 3.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "LIMITS"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-002",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "toMs: Timestamp / {seconds,nanoseconds} / Date / number to epoch ms, null for anything else (GR#16, never new Date(rawField)).",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "toMs"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-003",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "phaseOf: drill phase, 'idle' for a missing state or phase.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "phaseOf"
+      },
+      "callChain": {
+        "calledBy": [],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-004",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "sameDrillState(a, b): compare-and-set key over phase, operation, since and the fields some writes change without moving since (startAfter, awaitOperation, cleanupAttempts, smokeRecorded), so two invocations never both act and a stale copy never writes back an older attempt count or flag.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "sameDrillState"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-036"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:51:20.724Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-005",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "decideDrillStep(state, opStatus, nowMs): the one step to take: none, wait, verify, import-failed, import-timeout, start-stale, cleanup-start-due (startAfter passed and any awaited cancelled import has stopped), cleanup-give-up (attempts spent), cleanup-done (bulk delete finished; caller must prove the project empty), cleanup-failed, cleanup-timeout, reset-unknown. A state with no readable since is treated as stale (never waits for ever).",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "decideDrillStep"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-006",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "operationStatus: reduce a google-gax Operation to { done, error } (error = rpc Status code and message), or { checkError } when no operation came back.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "operationStatus"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-038"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-04T11:22:49.598Z",
+      "lastUpdated": "2026-12-04T11:22:49.598Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-045",
+      "version": 1,
+      "logic_category": "ERROR_HANDLING",
+      "description": "recordCleanupResult: lastRecoveryCleanup* status fields (GR#17; /health-check CHECK 11 ages lastRecoveryCleanupTimestamp) and, on FAILED, error_logs PX-7006. v3.26.6, BUG-RECOVERY-DRILL-001: the 2026-11-29 cleanup was killed before its catch could write anything.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recordCleanupResult"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-024",
+          "BACKUP_FUNCTIONS-048"
+        ]
+      },
+      "created": "2026-12-04T11:23:25.749Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "RECOVERY_DRILL_STATE-007",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "cleanupExhausted(state): true when cleanupAttempts has reached MAX_CLEANUP_ATTEMPTS.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/recovery-drill-state.js",
+        "functionName": "cleanupExhausted"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-048"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-046",
+      "version": 1,
+      "logic_category": "ERROR_HANDLING",
+      "description": "recordSmokeSafely: recordSmokeResult that never stops the cleanup behind it. A failed write is logged and smokeRecorded stays false, so the result is written again when the cleanup finishes; a successful write is noted in the claimed state by compare-and-set.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recordSmokeSafely"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-049",
+          "BACKUP_FUNCTIONS-052"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-025",
+          "BACKUP_FUNCTIONS-036"
+        ]
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-047",
+      "version": 1,
+      "logic_category": "VALIDATION",
+      "description": "recoveryProjectCollections: top-level collection ids that still hold documents in prix6-recovery-test (listCollections). Empty = empty project. Proves a cleanup really emptied the project (a bulk delete leaves documents written after it started) and that an import starts on an empty project.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recoveryProjectCollections"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-021"
+        ],
+        "calls": []
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-048",
+      "version": 1,
+      "logic_category": "ERROR_HANDLING",
+      "description": "retryOrGiveUpCleanup: after a bulk delete failed, timed out or left data behind, claim a retry after CLEANUP_RETRY_DELAY, or when the attempts are spent go idle with FAILED (the next drill empties the project before importing). Every attempt writes PX-7006.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "retryOrGiveUpCleanup"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039"
+        ],
+        "calls": [
+          "RECOVERY_DRILL_STATE-007",
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-037",
+          "BACKUP_FUNCTIONS-045",
+          "BACKUP_FUNCTIONS-049"
+        ]
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-049",
+      "version": 1,
+      "logic_category": "ERROR_HANDLING",
+      "description": "recordUnfinishedDrill: when a cleanup gives up, write the smoke result still owed: a verified result never recorded, or FAILED for a pre-clean whose drill could not import.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recordUnfinishedDrill"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-039",
+          "BACKUP_FUNCTIONS-048"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-046"
+        ]
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:41:52.837Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-052",
+      "version": 1,
+      "logic_category": "ORCHESTRATION",
+      "description": "startRecoveryImport: with a won import claim on a project proved empty, starts importDocuments (all collections) from <backupPath>/firestore; recordDrillOperation records it. If the request errors the import may still have been accepted: FAILED is recorded and a cleanup is claimed that waits IMPORT_SETTLE before deleting. An unrecorded import goes stale after START_GRACE and is cleaned up the same way.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "startRecoveryImport"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-021",
+          "BACKUP_FUNCTIONS-039"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-034",
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-037",
+          "BACKUP_FUNCTIONS-046",
+          "BACKUP_FUNCTIONS-053"
+        ]
+      },
+      "created": "2026-12-04T11:41:52.837Z",
+      "lastUpdated": "2026-12-04T11:51:20.724Z"
+    },
+    {
+      "guid": "BACKUP_FUNCTIONS-053",
+      "version": 1,
+      "logic_category": "ERROR_HANDLING",
+      "description": "recordDrillOperation: records a just-started import or bulk delete in the drill state by compare-and-set from the claim. If the state moved on or the write itself failed, the operation is untracked and goes to error_logs (PX-7004 import / PX-7006 delete), never only to the console; a failed recording is not reported as a failed start.",
+      "dependencies": [],
+      "location": {
+        "filePath": "functions/index.js",
+        "functionName": "recordDrillOperation"
+      },
+      "callChain": {
+        "calledBy": [
+          "BACKUP_FUNCTIONS-024",
+          "BACKUP_FUNCTIONS-052"
+        ],
+        "calls": [
+          "BACKUP_FUNCTIONS-036",
+          "BACKUP_FUNCTIONS-032"
+        ]
+      },
+      "created": "2026-12-04T11:51:20.724Z",
+      "lastUpdated": "2026-12-04T11:51:20.724Z"
     }
   ],
   "firestoreCollections": {
@@ -58769,7 +59265,7 @@
       }
     }
   },
-  "last_updated": "2026-12-03",
+  "last_updated": "2026-12-04",
   "lessons": [
     {
       "id": "WA-HEALTH-PUBLIC",

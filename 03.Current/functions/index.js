@@ -12,8 +12,10 @@
  *                     doc, and Cloud Logging (BACKUP_HEARTBEAT structured log used
  *                     by the Dead Man's Switch MQL alert).
  *
- * dailyBackup      — 02:00 UTC daily: Firestore export + Auth JSON to GCS
- * runRecoveryTest  — 04:00 UTC Sundays: Smoke test via import into recovery project
+ * dailyBackup            — 02:00 UTC daily: Firestore export + Auth JSON to GCS
+ * runRecoveryTest        — 04:00 UTC Sundays: starts the restore drill (import into the recovery project)
+ * cleanupRecoveryProject — every 10 min, 04:00-09:50 UTC Sundays: drives the drill (verify the import,
+ *                          then a server-side bulk delete of the recovery project); BUG-RECOVERY-DRILL-001
  */
 
 const { onSchedule } = require("firebase-functions/v2/scheduler");
@@ -28,6 +30,16 @@ const { Storage } = require("@google-cloud/storage");
 const crypto = require("crypto");
 const ERROR_CODES = require("./error-codes.json");
 const { computeWatchdogVerdict } = require("./whatsapp-watchdog-verdict"); // BUG-WA-WATCHDOG-BLIND-001
+const {
+  PHASES: DRILL_PHASES,
+  phaseOf: drillPhaseOf,
+  sameDrillState,
+  decideDrillStep,
+  operationStatus,
+  toMs: drillToMs,
+  LIMITS: DRILL_LIMITS,
+  cleanupExhausted,
+} = require("./recovery-drill-state"); // BUG-RECOVERY-DRILL-001
 
 // GUID: BACKUP_FUNCTIONS-001-v03
 // [Intent] Initialise the Firebase Admin SDK once at cold-start so all
@@ -881,388 +893,856 @@ exports.listBackupHistory = onCall(
   }
 );
 
+// ── Restore drill (BUG-RECOVERY-DRILL-001) ─────────────────────
+// The drill imports the latest backup into prix6-recovery-test, verifies it, then empties the project.
+// Until v3.26.6 runRecoveryTest waited on the import and cleanupRecoveryProject ran a client-side
+// recursiveDelete, each inside a 540 s scheduled function (the firebase-functions cap). On 2026-11-29
+// both were killed at the cap: the cleanup died before its catch ran, 38,635 production docs (login
+// and verification-token PII) stayed in the recovery project and backup_status still said SUCCESS.
+// Now every step is short. The state lives in backup_status/latest.recoveryDrill (logic and tests in
+// recovery-drill-state.js); each invocation checks the server-side operation and takes one step:
+//   runRecoveryTest (Sun 04:00)        checks the recovery project is empty (if not, empties it first),
+//                                      starts the import and returns
+//   cleanupRecoveryProject (every 10 min, every day; idle runs read one document)
+//                                      import done -> verify, record the result, start a Firestore bulk
+//                                      delete; bulk delete done -> check the project really is empty,
+//                                      record the cleanup result, or retry (3 attempts)
+//   manualSmokeTest                    starts the drill and drives it inline for up to 25 minutes
+// Each transition is a compare-and-set in a transaction, so overlapping invocations never both act.
+// A bulk delete leaves documents written after it starts, so it is never started while an import
+// may still be writing: a cancelled import is awaited, an import we lost track of gets an hour to
+// settle, and every cleanup ends with an emptiness check.
+
+const DRILL_FIELD = "recoveryDrill";
+const MANUAL_DRIVE_MS = 25 * 60 * 1000; // manualSmokeTest timeoutSeconds is 1800
+const MANUAL_POLL_MS = 20 * 1000;
+const MANUAL_MAX_STEP_ERRORS = 5;
+
+const errText = (err) => (err && err.message) || String(err);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// GUID: BACKUP_FUNCTIONS-034-v01
+/**
+ * recoveryAdminClient — FirestoreAdminClient bound to the recovery project (import, bulk delete and
+ * their long-running-operation status). closeAdminClient releases its gRPC channels: the client's own
+ * close() only closes the operations client when the main stub was started, and the status and cancel
+ * calls never start it.
+ * [Downstream Impact] Never points at MAIN_PROJECT (module-level isolation guard above).
+ */
+function recoveryAdminClient() {
+  return new FirestoreAdminClient({ projectId: RECOVERY_PROJECT });
+}
+async function closeAdminClient(admin) {
+  try {
+    if (admin.firestoreAdminStub) await admin.close();
+    else admin.operationsClient.close();
+  } catch (err) {
+    console.warn(`Recovery admin client close failed: ${errText(err)}`);
+  }
+}
+
+// GUID: BACKUP_FUNCTIONS-035-v01
+/**
+ * readDrillState — the status doc and its recoveryDrill map (null when the drill never ran).
+ */
+async function readDrillState(db) {
+  const snap = await db.collection(STATUS_COLLECTION).doc(STATUS_DOC).get();
+  const data = snap.exists ? snap.data() : {};
+  return { data, drill: data[DRILL_FIELD] || null };
+}
+
+// GUID: BACKUP_FUNCTIONS-036-v01
+/**
+ * casDrillState — compare-and-set on backup_status/latest.recoveryDrill.
+ * [Intent] Writes `next` only if the stored state still matches `expected` (phase, operation, since),
+ *          inside a transaction. mergeFields replaces the whole map, so stale keys never linger,
+ *          and leaves every other status field alone.
+ * [Downstream Impact] Returns true when this caller won the transition; false means another
+ *          invocation already moved the drill on and this caller must not act.
+ */
+async function casDrillState(db, expected, next) {
+  const ref = db.collection(STATUS_COLLECTION).doc(STATUS_DOC);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const current = snap.exists ? snap.data()[DRILL_FIELD] || null : null;
+    if (!sameDrillState(current, expected)) return false;
+    tx.set(ref, { [DRILL_FIELD]: next, updatedAt: Timestamp.now() }, { mergeFields: [DRILL_FIELD, "updatedAt"] });
+    return true;
+  });
+}
+
+// GUID: BACKUP_FUNCTIONS-037-v01
+/**
+ * idleDrill / importClaim / cleanupClaim — the next states.
+ * cleanupClaim opts: verifyOutcome (the smoke result this cleanup follows), delayMs (when the driver
+ * may start the bulk delete if the claimer does not; default START_GRACE, so the claimer starts it
+ * itself), awaitOperation (an import that must stop first), thenImport (pre-clean before an import).
+ */
+function idleDrill(drill, outcome) {
+  return {
+    phase: DRILL_PHASES.IDLE,
+    operation: null,
+    since: Timestamp.now(),
+    correlationId: drill.correlationId || null,
+    trigger: drill.trigger || null,
+    drillStartedAt: drill.drillStartedAt || null,
+    lastOutcome: outcome,
+  };
+}
+function importClaim(drill) {
+  return {
+    phase: DRILL_PHASES.IMPORT,
+    operation: null,
+    since: Timestamp.now(),
+    drillStartedAt: drill.drillStartedAt || Timestamp.now(),
+    correlationId: drill.correlationId,
+    trigger: drill.trigger,
+    backupPath: drill.backupPath,
+  };
+}
+function cleanupClaim(drill, opts = {}) {
+  const hasOutcome = Object.prototype.hasOwnProperty.call(opts, "verifyOutcome");
+  return {
+    ...drill,
+    phase: DRILL_PHASES.CLEANUP,
+    operation: null,
+    since: Timestamp.now(),
+    startAfter: Timestamp.fromMillis(Date.now() + (opts.delayMs != null ? opts.delayMs : DRILL_LIMITS.START_GRACE_MS)),
+    awaitOperation: opts.awaitOperation || null,
+    verifyOutcome: hasOutcome ? opts.verifyOutcome : drill.verifyOutcome || null,
+    smokeRecorded: hasOutcome ? false : drill.smokeRecorded === true,
+    cleanupAttempts: Number(drill.cleanupAttempts) || 0,
+    thenImport: opts.thenImport != null ? opts.thenImport : drill.thenImport === true,
+  };
+}
+
+// GUID: BACKUP_FUNCTIONS-025-v06
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): one writer for the smoke result, used by every path
+//   (verified, import failed or timed out, start refused). Was duplicated in runRecoveryTest and
+//   manualSmokeTest.
+/**
+ * recordSmokeResult — write the drill's verification result.
+ * [Intent] SUCCESS: backup_status/latest smoke fields (dashboard green) + a backup_history entry.
+ *          FAILED: the same, plus error_logs (Aaron's rule 2026-07-26, BUG-SMOKE-001).
+ * [Downstream Impact] BackupHealthDashboard reads the status fields via useDoc; /health-check
+ *          CHECK 11 ages lastSmokeTestTimestamp (8-day bound). History doc id = the drill's
+ *          correlationId, so a repeated write for the same drill overwrites rather than duplicates.
+ */
+async function recordSmokeResult(db, drill, outcome) {
+  const correlationId = drill.correlationId || generateCorrelationId("smoke");
+  const trigger = drill.trigger || "scheduled";
+  const now = Timestamp.now();
+  if (outcome.ok) {
+    await writeStatus(db, {
+      lastSmokeTestTimestamp: now,
+      lastSmokeTestStatus: "SUCCESS",
+      lastSmokeTestError: null,
+      smokeTestCorrelationId: correlationId,
+      lastSmokeTestVerification: outcome.verification || null,
+    });
+    console.log(JSON.stringify({
+      severity: "INFO",
+      message: "SMOKE_TEST_COMPLETE",
+      correlationId,
+      trigger,
+      backupPath: drill.backupPath || null,
+      verification: outcome.verification || null,
+      timestamp: new Date().toISOString(),
+    }));
+  } else {
+    // @SECURITY_FIX (Wave 10): log the message only, never the full error object.
+    console.error(JSON.stringify({
+      severity: "ERROR",
+      message: "RECOVERY_TEST_FAILED",
+      correlationId,
+      trigger,
+      error: outcome.error,
+      timestamp: new Date().toISOString(),
+    }));
+    await writeStatus(db, {
+      lastSmokeTestTimestamp: now,
+      lastSmokeTestStatus: "FAILED",
+      lastSmokeTestError: outcome.error,
+      smokeTestCorrelationId: correlationId,
+    });
+    await writeErrorLog(db, {
+      code: ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code,
+      message: `Backup smoke test FAILED (${trigger}): ${outcome.error}`,
+      correlationId,
+      context: { source: "functions/recoveryDrill", trigger, phase: "verify" },
+    });
+  }
+  await db.collection(HISTORY_COLLECTION).doc(correlationId).set({
+    timestamp: now,
+    type: "smoke_test",
+    status: outcome.ok ? "SUCCESS" : "FAILED",
+    path: outcome.ok ? drill.backupPath || null : null,
+    sizeBytes: 0,
+    correlationId,
+    trigger,
+    startedAt: drill.drillStartedAt || now,
+    completedAt: now,
+    ...(outcome.ok ? {} : { error: outcome.error }),
+  });
+}
+
+// GUID: BACKUP_FUNCTIONS-046-v01
+/**
+ * recordSmokeSafely — recordSmokeResult that never stops the cleanup behind it.
+ * [Intent] Emptying the recovery project matters more than the status write: if recording throws,
+ *          the error is logged and smokeRecorded stays false, so the result is written again when
+ *          the cleanup finishes. With track=true a successful write is noted in the claimed state.
+ * @returns {Promise<object>} the state to carry forward (the claim, with smokeRecorded set if noted)
+ */
+async function recordSmokeSafely(db, claim, outcome, track = true) {
+  try {
+    await recordSmokeResult(db, claim, outcome);
+  } catch (err) {
+    console.error(JSON.stringify({ severity: "ERROR", message: "RECOVERY_SMOKE_RECORD_FAILED", correlationId: claim.correlationId || null, error: errText(err) }));
+    return claim;
+  }
+  if (!track) return claim;
+  const recorded = { ...claim, smokeRecorded: true };
+  return (await casDrillState(db, claim, recorded)) ? recorded : claim;
+}
+
+// GUID: BACKUP_FUNCTIONS-045-v01
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): the cleanup result now has its own writer, and a FAILED
+//   result always reaches error_logs (the 2026-11-29 cleanup was killed before its catch could run).
+/**
+ * recordCleanupResult — lastRecoveryCleanup* status fields (GR#17, CHECK 11 ages the timestamp)
+ * and, on failure, an error_logs entry.
+ */
+async function recordCleanupResult(db, drill, { ok, error }) {
+  const correlationId = drill.correlationId || generateCorrelationId("rcln");
+  if (ok) {
+    await writeStatus(db, {
+      lastRecoveryCleanupTimestamp: Timestamp.now(),
+      lastRecoveryCleanupStatus: "SUCCESS",
+      lastRecoveryCleanupError: null,
+      recoveryCleanupCorrelationId: correlationId,
+    });
+    console.log(JSON.stringify({ severity: "INFO", message: "RECOVERY_CLEANUP_COMPLETE", correlationId }));
+    return;
+  }
+  console.error(JSON.stringify({ severity: "ERROR", message: "RECOVERY_CLEANUP_FAILED", correlationId, error }));
+  await writeStatus(db, {
+    lastRecoveryCleanupTimestamp: Timestamp.now(),
+    lastRecoveryCleanupStatus: "FAILED",
+    lastRecoveryCleanupError: error,
+    recoveryCleanupCorrelationId: correlationId,
+  });
+  await writeErrorLog(db, {
+    code: ERROR_CODES.BACKUP_CLEANUP_FAILED.code,
+    message: `Recovery-project cleanup FAILED: ${error}`,
+    correlationId,
+    context: { source: "functions/recoveryDrill", phase: "cleanup" },
+  });
+}
+
+// GUID: BACKUP_FUNCTIONS-047-v01
+/**
+ * recoveryProjectCollections — top-level collection ids that still hold documents in the recovery
+ * project (Firestore lists only collections with documents beneath them). Empty array = empty project.
+ * [Intent] Proves a cleanup really emptied the project, and that an import starts on an empty project
+ *          (so verification cannot pass on data left by an earlier drill).
+ */
+async function recoveryProjectCollections() {
+  const recoveryDb = new FirestoreDataClient({ projectId: RECOVERY_PROJECT });
+  try {
+    const cols = await recoveryDb.listCollections();
+    return cols.map((c) => c.id);
+  } finally {
+    await recoveryDb.terminate().catch(() => {});
+  }
+}
+
+// GUID: BACKUP_FUNCTIONS-023-v05
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): moved out of runRecoveryTest/manualSmokeTest into one
+//   function the drill driver calls once the import operation has finished. Same checks as before.
+/**
+ * verifyRecoveryImport — check the restored data.
+ * [Intent] 1. system_status/heartbeat exists, 2. users has at least one doc (both missing = the
+ *          backup is empty or corrupt: FAILED). Then, non-fatal, the Auth export (auth/users.json)
+ *          and the Storage export prefix: an errored check writes error_logs (PX-7003 / PX-7010) but
+ *          does not fail the drill (older backups predate them). The import always starts on a
+ *          project proved empty (startRecoveryDrill), so what is found came from this backup.
+ * [Inbound Trigger] advanceRecoveryDrill, action 'verify'.
+ * [Downstream Impact] Returns { ok, error, verification }; read-only on the recovery project and GCS.
+ */
+async function verifyRecoveryImport(db, drill) {
+  const correlationId = drill.correlationId || generateCorrelationId("smoke");
+  const backupPath = drill.backupPath;
+  // @SECURITY_FIX (Wave 10): the path is re-checked here because it now comes back from the status doc.
+  const EXPECTED_PATH_PREFIX = `gs://${BUCKET}/`;
+  if (typeof backupPath !== "string" || !backupPath.startsWith(EXPECTED_PATH_PREFIX)) {
+    return { ok: false, error: `Invalid backup path in the drill state: '${String(backupPath).substring(0, 60)}'` };
+  }
+
+  const recoveryDb = new FirestoreDataClient({ projectId: RECOVERY_PROJECT });
+  let heartbeatExists;
+  let usersHaveData;
+  try {
+    const heartbeatDoc = await recoveryDb.collection("system_status").doc("heartbeat").get();
+    const usersSnapshot = await recoveryDb.collection("users").limit(1).get();
+    heartbeatExists = heartbeatDoc.exists;
+    usersHaveData = !usersSnapshot.empty;
+  } finally {
+    await recoveryDb.terminate().catch(() => {});
+  }
+  if (!heartbeatExists && !usersHaveData) {
+    return { ok: false, error: "Smoke test failed: neither system_status/heartbeat nor users data found" };
+  }
+
+  // GUID: BACKUP_FUNCTIONS-023A-v03
+  // [Intent] Auth backup file exists and holds user records (non-fatal; old backups lack it).
+  let authFileExists = false;
+  let authUserCount = 0;
+  const storage = new Storage();
+  const bucket = storage.bucket(BUCKET);
+  const relPath = backupPath.replace(`gs://${BUCKET}/`, "");
+  try {
+    const authFile = bucket.file(`${relPath}/auth/users.json`);
+    const [exists] = await authFile.exists();
+    if (exists) {
+      authFileExists = true;
+      const [contents] = await authFile.download();
+      const authData = JSON.parse(contents.toString());
+      authUserCount = Array.isArray(authData) ? authData.length : 0;
+    } else {
+      console.warn("Auth backup file not found (may be old backup format)");
+    }
+  } catch (authError) {
+    console.warn("Auth verification failed (non-critical):", errText(authError));
+    await writeErrorLog(db, {
+      code: ERROR_CODES.BACKUP_AUTH_EXPORT_FAILED.code,
+      message: `Smoke test Auth backup verification errored (non-fatal): ${errText(authError)}`,
+      correlationId,
+      context: { source: "functions/recoveryDrill", phase: "auth-verification" },
+    });
+  }
+
+  // GUID: BACKUP_FUNCTIONS-023B-v03
+  // [Intent] Storage backup prefix holds files (non-fatal; an empty prefix is benign).
+  let storageFileCount = 0;
+  let storageTotalBytes = 0;
+  try {
+    const [storageFiles] = await bucket.getFiles({ prefix: `${relPath}/storage/` });
+    storageFileCount = storageFiles.length;
+    for (const file of storageFiles) storageTotalBytes += Number(file.metadata.size) || 0;
+  } catch (storageError) {
+    console.warn("Storage verification failed (non-critical):", errText(storageError));
+    await writeErrorLog(db, {
+      code: ERROR_CODES.BACKUP_STORAGE_BACKUP_FAILED.code,
+      message: `Smoke test Storage backup verification errored (non-fatal): ${errText(storageError)}`,
+      correlationId,
+      context: { source: "functions/recoveryDrill", phase: "storage-verification" },
+    });
+  }
+
+  return {
+    ok: true,
+    error: null,
+    verification: { heartbeatExists, usersHaveData, authFileExists, authUserCount, storageFileCount, storageTotalBytes },
+  };
+}
+
+// GUID: BACKUP_FUNCTIONS-024-v06
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): cleanup is a server-side Firestore bulk delete
+//   (bulkDeleteDocuments long-running operation). It no longer depends on any function staying
+//   alive: the 2026-11-29 client-side recursiveDelete was killed at 540 s with 38,635 docs left.
+/**
+ * startRecoveryCleanup — start the bulk delete of every document in the recovery project and record
+ * its operation (and the attempt) in the claimed 'cleanup' state.
+ * [Inbound Trigger] advanceRecoveryDrill and startRecoveryDrill, holding a won cleanup claim.
+ * [Downstream Impact] A failed start records FAILED (PX-7006) and sets the claim's startAfter to the
+ *          retry delay; the driver retries until MAX_CLEANUP_ATTEMPTS. An operation started after the
+ *          state moved on is untracked: that is logged to error_logs, never only to the console.
+ */
+async function startRecoveryCleanup(db, claim) {
+  const attempt = (Number(claim.cleanupAttempts) || 0) + 1;
+  const admin = recoveryAdminClient();
+  let op;
+  try {
+    [op] = await admin.bulkDeleteDocuments({
+      name: admin.databasePath(RECOVERY_PROJECT, "(default)"),
+      collectionIds: [], // all collection groups, all namespaces
+    });
+  } catch (err) {
+    await closeAdminClient(admin);
+    const retry = { ...claim, cleanupAttempts: attempt, startAfter: Timestamp.fromMillis(Date.now() + DRILL_LIMITS.CLEANUP_RETRY_DELAY_MS) };
+    await casDrillState(db, claim, retry);
+    await recordCleanupResult(db, claim, {
+      ok: false,
+      error: `could not start the bulk delete (attempt ${attempt} of ${DRILL_LIMITS.MAX_CLEANUP_ATTEMPTS}): ${errText(err)}`,
+    });
+    return { started: false, error: errText(err) };
+  }
+  await closeAdminClient(admin);
+  // The delete is running from here on. Failing to record it is not a failed start: it is an
+  // untracked operation (the claim's startAfter lets the driver start another, which is harmless).
+  await recordDrillOperation(db, claim, {
+    ...claim,
+    operation: op.name,
+    since: Timestamp.now(),
+    awaitOperation: null,
+    cleanupAttempts: attempt,
+  }, "cleanup", { message: "RECOVERY_CLEANUP_STARTED", attempt });
+  return { started: true, operation: op.name };
+}
+
+// GUID: BACKUP_FUNCTIONS-053-v01
+/**
+ * recordDrillOperation — record a just-started import or bulk delete in the drill state (CAS from the
+ * claim). If the state has moved on, or the write itself fails, the operation is untracked: that goes
+ * to error_logs (PX-7004 for an import, PX-7006 for a delete), never only to the console.
+ */
+async function recordDrillOperation(db, claim, next, phase, logFields) {
+  let recorded = false;
+  let why = "the drill state had moved on";
+  try {
+    recorded = await casDrillState(db, claim, next);
+  } catch (err) {
+    why = `recording it failed: ${errText(err)}`;
+  }
+  if (recorded) {
+    console.log(JSON.stringify({ severity: "INFO", correlationId: claim.correlationId || null, trigger: claim.trigger || null, operation: next.operation, ...logFields }));
+    return true;
+  }
+  const isImport = phase === "import";
+  await writeErrorLog(db, {
+    code: isImport ? ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code : ERROR_CODES.BACKUP_CLEANUP_FAILED.code,
+    message: `Recovery ${isImport ? "import" : "bulk delete"} ${next.operation} started but is not tracked (${why})`,
+    correlationId: claim.correlationId || generateCorrelationId(isImport ? "smoke" : "rcln"),
+    context: { source: "functions/recoveryDrill", phase },
+  });
+  return false;
+}
+
+// GUID: BACKUP_FUNCTIONS-052-v01
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): starts the import and returns; never waits on it.
+/**
+ * startRecoveryImport — start the import of the claimed drill's backup into the recovery project.
+ * [Intent] Called with a won 'import' claim, after the project was proved empty.
+ * [Downstream Impact] Records the import operation. If the request fails, the import may still have
+ *          been accepted (a deadline after the server took it): the drill records FAILED and claims a
+ *          cleanup that waits IMPORT_SETTLE before deleting, then checks the project is empty.
+ */
+async function startRecoveryImport(db, claim) {
+  const EXPECTED_PATH_PREFIX = `gs://${BUCKET}/`;
+  if (typeof claim.backupPath !== "string" || !claim.backupPath.startsWith(EXPECTED_PATH_PREFIX)) {
+    const error = `Invalid backup path: expected prefix '${EXPECTED_PATH_PREFIX}', got '${String(claim.backupPath).substring(0, 60)}'`;
+    if (await casDrillState(db, claim, idleDrill(claim, "invalid-backup-path"))) {
+      await recordSmokeSafely(db, claim, { ok: false, error }, false);
+    }
+    return { started: false, error };
+  }
+  const admin = recoveryAdminClient();
+  let op;
+  try {
+    [op] = await admin.importDocuments({
+      name: admin.databasePath(RECOVERY_PROJECT, "(default)"),
+      inputUriPrefix: `${claim.backupPath}/firestore`,
+      collectionIds: [], // all collections
+    });
+  } catch (err) {
+    await closeAdminClient(admin);
+    const outcome = { ok: false, error: `could not start the import: ${errText(err)}` };
+    const cleanup = cleanupClaim(claim, { verifyOutcome: outcome, delayMs: DRILL_LIMITS.IMPORT_SETTLE_MS, thenImport: false });
+    if (await casDrillState(db, claim, cleanup)) await recordSmokeSafely(db, cleanup, outcome);
+    return { started: false, error: outcome.error };
+  }
+  await closeAdminClient(admin);
+  // Unrecorded, the claim goes stale after START_GRACE and is cleaned up after IMPORT_SETTLE.
+  await recordDrillOperation(db, claim, { ...claim, operation: op.name }, "import", { message: "RECOVERY_IMPORT_STARTED" });
+  return { started: true, operation: op.name };
+}
+
+// GUID: BACKUP_FUNCTIONS-038-v01
+/**
+ * checkDrillOperation — status of the import or bulk delete LRO as { done, error } or { checkError }.
+ * cancelDrillOperation — best-effort cancel of a timed-out operation (cancel is asynchronous: the
+ * operation reports done later, which is why the cleanup after an import timeout awaits it).
+ */
+async function checkDrillOperation(kind, name) {
+  const admin = recoveryAdminClient();
+  try {
+    const op = kind === DRILL_PHASES.IMPORT
+      ? await admin.checkImportDocumentsProgress(name)
+      : await admin.checkBulkDeleteDocumentsProgress(name);
+    return operationStatus(op);
+  } catch (err) {
+    return { checkError: errText(err) };
+  } finally {
+    await closeAdminClient(admin);
+  }
+}
+async function cancelDrillOperation(name) {
+  const admin = recoveryAdminClient();
+  try {
+    await admin.operationsClient.cancelOperation({ name });
+  } catch (err) {
+    console.warn(`Could not cancel ${name}: ${errText(err)}`);
+  } finally {
+    await closeAdminClient(admin);
+  }
+}
+
+// GUID: BACKUP_FUNCTIONS-048-v01
+/**
+ * retryOrGiveUpCleanup — after a bulk delete failed, timed out, or left data behind: claim a retry
+ * after CLEANUP_RETRY_DELAY, or, when the attempts are spent, go idle with FAILED (the next drill
+ * start finds the data and empties the project before importing). Every attempt writes PX-7006.
+ */
+async function retryOrGiveUpCleanup(db, drill, reason, step) {
+  const lost = { action: "lost-race", reason: `another invocation moved the drill on (${step.action})` };
+  if (cleanupExhausted(drill)) {
+    if (!(await casDrillState(db, drill, idleDrill(drill, "cleanup-failed")))) return lost;
+    await recordUnfinishedDrill(db, drill); // never throws: owed results first
+    await recordCleanupResult(db, drill, {
+      ok: false,
+      error: `${reason}; gave up after ${Number(drill.cleanupAttempts) || 0} bulk delete attempts, prix6-recovery-test may still hold imported data (the next drill empties it before importing)`,
+    });
+    return { action: "cleanup-gave-up", reason };
+  }
+  const claim = cleanupClaim(drill, { delayMs: DRILL_LIMITS.CLEANUP_RETRY_DELAY_MS });
+  if (!(await casDrillState(db, drill, claim))) return lost;
+  await recordCleanupResult(db, drill, {
+    ok: false,
+    error: `${reason}; retrying in ${Math.round(DRILL_LIMITS.CLEANUP_RETRY_DELAY_MS / 60000)} min (attempt ${(Number(drill.cleanupAttempts) || 0) + 1} of ${DRILL_LIMITS.MAX_CLEANUP_ATTEMPTS})`,
+  });
+  return step;
+}
+
+// GUID: BACKUP_FUNCTIONS-049-v01
+/**
+ * recordUnfinishedDrill — when a cleanup gives up: write the smoke result that is still owed (a
+ * verified result never recorded, or FAILED for a pre-clean whose drill could not import).
+ */
+async function recordUnfinishedDrill(db, drill) {
+  if (drill.verifyOutcome && drill.smokeRecorded !== true) {
+    await recordSmokeSafely(db, drill, drill.verifyOutcome, false);
+  } else if (drill.thenImport) {
+    await recordSmokeSafely(db, drill, { ok: false, error: "the drill could not run: the recovery project could not be emptied before the import" }, false);
+  }
+}
+
+// GUID: BACKUP_FUNCTIONS-039-v01
+/**
+ * advanceRecoveryDrill — take at most one step of the drill (see recovery-drill-state.js).
+ * [Intent] Claim the transition first (compare-and-set), act second: only the invocation that wins
+ *          the claim records results or starts the next operation.
+ * [Inbound Trigger] cleanupRecoveryProject (every 10 min), manualSmokeTest (inline), and
+ *          startRecoveryDrill before a new import.
+ * [Downstream Impact] Writes backup_status/latest (drill state, smoke and cleanup results),
+ *          backup_history, error_logs on failure; starts imports and bulk deletes in the recovery
+ *          project only.
+ * @returns {Promise<{action: string, reason: string}>}
+ */
+async function advanceRecoveryDrill(db) {
+  const { drill } = await readDrillState(db);
+  const phase = drillPhaseOf(drill);
+  if (phase === DRILL_PHASES.IDLE) return { action: "none", reason: "idle" };
+
+  let opStatus = null;
+  if (drill.operation) opStatus = await checkDrillOperation(phase, drill.operation);
+  else if (phase === DRILL_PHASES.CLEANUP && drill.awaitOperation) opStatus = await checkDrillOperation(DRILL_PHASES.IMPORT, drill.awaitOperation);
+  const step = decideDrillStep(drill, opStatus, Date.now());
+  const lost = { action: "lost-race", reason: `another invocation moved the drill on (${step.action})` };
+
+  switch (step.action) {
+    case "wait":
+      if (opStatus && opStatus.checkError) console.warn(`Recovery drill status check failed: ${opStatus.checkError}`);
+      return step;
+
+    case "verify":
+    case "import-failed": {
+      // The import operation has finished (well or badly), so nothing is writing: delete straight away.
+      let outcome;
+      if (step.action === "verify") {
+        try {
+          outcome = await verifyRecoveryImport(db, drill);
+        } catch (err) {
+          // A read that errored (e.g. UNAVAILABLE) is not a failed backup: retry on the next run while
+          // the import window lasts, then fail loudly. Nothing else is writing, so waiting is safe.
+          const startedMs = drillToMs(drill.since);
+          if (startedMs != null && Date.now() - startedMs <= DRILL_LIMITS.IMPORT_MAX_MS) {
+            console.warn(JSON.stringify({ severity: "WARNING", message: "RECOVERY_VERIFY_RETRY", correlationId: drill.correlationId || null, error: errText(err) }));
+            return { action: "wait", reason: `verification read failed, retrying: ${errText(err)}` };
+          }
+          outcome = { ok: false, error: `verification errored: ${errText(err)}` };
+        }
+      } else {
+        outcome = { ok: false, error: step.reason };
+      }
+      const claim = cleanupClaim(drill, { verifyOutcome: outcome });
+      if (!(await casDrillState(db, drill, claim))) return lost;
+      const recorded = await recordSmokeSafely(db, claim, outcome);
+      await startRecoveryCleanup(db, recorded);
+      return step;
+    }
+
+    case "import-timeout": {
+      // Cancel, then let the driver start the delete only once the import reports done.
+      const outcome = { ok: false, error: step.reason };
+      const claim = cleanupClaim(drill, { verifyOutcome: outcome, delayMs: 0, awaitOperation: drill.operation });
+      if (!(await casDrillState(db, drill, claim))) return lost;
+      await cancelDrillOperation(drill.operation);
+      await recordSmokeSafely(db, claim, outcome);
+      return step;
+    }
+
+    case "start-stale": {
+      // An import may have been accepted without its operation being recorded: let it settle first.
+      const outcome = { ok: false, error: step.reason };
+      const claim = cleanupClaim(drill, { verifyOutcome: outcome, delayMs: DRILL_LIMITS.IMPORT_SETTLE_MS });
+      if (!(await casDrillState(db, drill, claim))) return lost;
+      await recordSmokeSafely(db, claim, outcome);
+      return step;
+    }
+
+    case "cleanup-start-due": {
+      // Moving startAfter makes a racing invocation that reads this claim wait instead of starting a
+      // second delete; awaitOperation is done with (the import stopped, or the wait ran out).
+      const claim = {
+        ...drill,
+        since: Timestamp.now(),
+        startAfter: Timestamp.fromMillis(Date.now() + DRILL_LIMITS.START_GRACE_MS),
+        awaitOperation: null,
+      };
+      if (!(await casDrillState(db, drill, claim))) return lost;
+      let current = claim;
+      if (drill.verifyOutcome && drill.smokeRecorded !== true) current = await recordSmokeSafely(db, claim, drill.verifyOutcome);
+      await startRecoveryCleanup(db, current);
+      return step;
+    }
+
+    case "cleanup-give-up": {
+      if (!(await casDrillState(db, drill, idleDrill(drill, "cleanup-gave-up")))) return lost;
+      await recordUnfinishedDrill(db, drill); // never throws: owed results first
+      await recordCleanupResult(db, drill, {
+        ok: false,
+        error: `gave up after ${Number(drill.cleanupAttempts) || 0} bulk delete attempts; prix6-recovery-test may still hold imported data (the next drill empties it before importing)`,
+      });
+      return step;
+    }
+
+    case "cleanup-done": {
+      // A finished bulk delete is not proof: documents written after it started survive it.
+      let leftover = null;
+      let checkError = null;
+      try {
+        leftover = await recoveryProjectCollections();
+      } catch (err) {
+        checkError = errText(err);
+      }
+      if (leftover && leftover.length === 0) {
+        if (drill.thenImport) {
+          const next = importClaim(drill);
+          if (!(await casDrillState(db, drill, next))) return lost;
+          await startRecoveryImport(db, next); // first: a failed status write must not stop the drill
+          await recordCleanupResult(db, drill, { ok: true });
+          return { action: "preclean-done", reason: "recovery project emptied; import started" };
+        }
+        if (!(await casDrillState(db, drill, idleDrill(drill, "complete")))) return lost;
+        if (drill.verifyOutcome && drill.smokeRecorded !== true) await recordSmokeSafely(db, drill, drill.verifyOutcome, false);
+        await recordCleanupResult(db, drill, { ok: true });
+        return step;
+      }
+      const reason = leftover
+        ? `bulk delete finished but ${leftover.length} collection(s) still hold data (${leftover.slice(0, 5).join(", ")})`
+        : `could not check that the recovery project is empty: ${checkError}`;
+      return retryOrGiveUpCleanup(db, drill, reason, step);
+    }
+
+    case "cleanup-failed":
+    case "cleanup-timeout":
+      if (step.action === "cleanup-timeout") await cancelDrillOperation(drill.operation);
+      return retryOrGiveUpCleanup(db, drill, step.reason, step);
+
+    case "reset-unknown":
+    default: {
+      if (!(await casDrillState(db, drill, idleDrill(drill, "reset")))) return lost;
+      await writeErrorLog(db, {
+        code: ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code,
+        message: `Recovery drill state reset: ${step.reason}`,
+        correlationId: drill.correlationId || generateCorrelationId("smoke"),
+        context: { source: "functions/recoveryDrill", phase: String(phase).slice(0, 40) },
+      });
+      return step;
+    }
+  }
+}
+
+// GUID: BACKUP_FUNCTIONS-021-v04
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): starts the import and returns; no longer waits on it.
+/**
+ * startRecoveryDrill — begin a drill: finish or fail the previous one first, make sure the recovery
+ * project is empty, then import the latest backup into it.
+ * [Intent] Refuses when the previous drill is still unfinished after one step: importing again while
+ *          a cleanup is pending would copy production PII in again. A project that still holds data
+ *          (an earlier cleanup gave up) is emptied first (pre-clean, thenImport) and the import starts
+ *          when it is proved empty, so verification only ever sees this backup's data.
+ * [Inbound Trigger] runRecoveryTest (scheduled), manualSmokeTest (admin).
+ * [Downstream Impact] Refusals and failures are written by recordSmokeResult (status, history,
+ *          error_logs), except a lost race and a manual run refused because a drill is in progress
+ *          (that drill records its own result; the admin just gets the message). A scheduled run that
+ *          finds last week's drill still unfinished IS recorded as FAILED: that drill is stuck.
+ * @returns {Promise<{started: boolean, preclean?: boolean, operation?: string, error?: string}>}
+ */
+async function startRecoveryDrill(db, { trigger, correlationId }) {
+  const refused = async (error, record = true) => {
+    if (record) {
+      await recordSmokeResult(db, { correlationId, trigger, drillStartedAt: Timestamp.now(), backupPath: null }, { ok: false, error });
+    }
+    return { started: false, error };
+  };
+
+  let { data, drill } = await readDrillState(db);
+  if (drillPhaseOf(drill) !== DRILL_PHASES.IDLE) {
+    await advanceRecoveryDrill(db);
+    ({ data, drill } = await readDrillState(db));
+    if (drillPhaseOf(drill) !== DRILL_PHASES.IDLE) {
+      const sinceMs = drillToMs(drill.since);
+      return refused(
+        `previous restore drill still in phase '${String(drill.phase).slice(0, 40)}' since ` +
+        `${sinceMs != null ? new Date(sinceMs).toISOString() : "an unknown time"}; not importing again until it finishes`,
+        trigger !== "manual"
+      );
+    }
+  }
+
+  const backupPath = data.lastBackupPath;
+  if (!backupPath) return refused("No backup path found in backup_status/latest");
+  // @SECURITY_FIX (Wave 10): validate the path before it becomes a GCS import URI (SSRF-style guard).
+  const EXPECTED_PATH_PREFIX = `gs://${BUCKET}/`;
+  if (typeof backupPath !== "string" || !backupPath.startsWith(EXPECTED_PATH_PREFIX)) {
+    return refused(`Invalid backup path: expected prefix '${EXPECTED_PATH_PREFIX}', got '${String(backupPath).substring(0, 60)}'`);
+  }
+
+  let leftover;
+  try {
+    leftover = await recoveryProjectCollections();
+  } catch (err) {
+    return refused(`could not check that the recovery project is empty before importing: ${errText(err)}`);
+  }
+
+  const meta = { drillStartedAt: Timestamp.now(), correlationId, trigger, backupPath };
+  if (leftover.length > 0) {
+    const claim = cleanupClaim(meta, { thenImport: true });
+    if (!(await casDrillState(db, drill, claim))) {
+      return { started: false, error: "another restore drill started at the same moment" };
+    }
+    await writeErrorLog(db, {
+      code: ERROR_CODES.BACKUP_CLEANUP_FAILED.code,
+      message: `prix6-recovery-test held data before the drill (${leftover.length} collection(s): ${leftover.slice(0, 5).join(", ")}); emptying it before the import`,
+      correlationId,
+      context: { source: "functions/recoveryDrill", phase: "pre-clean", trigger },
+    });
+    await startRecoveryCleanup(db, claim);
+    return { started: true, preclean: true };
+  }
+
+  const claim = importClaim(meta);
+  if (!(await casDrillState(db, drill, claim))) {
+    console.warn(JSON.stringify({ severity: "WARNING", message: "RECOVERY_DRILL_START_LOST_RACE", correlationId, trigger }));
+    return { started: false, error: "another restore drill started at the same moment" };
+  }
+  return startRecoveryImport(db, claim);
+}
+
 // ── runRecoveryTest ────────────────────────────────────────────
-// GUID: BACKUP_FUNCTIONS-020-v03
+// GUID: BACKUP_FUNCTIONS-020-v04
 /**
  * runRecoveryTest — Scheduled Cloud Function (2nd-gen, Cloud Run)
  *
- * [Intent] Every Sunday at 04:00 UTC (2 hours after the daily backup),
- *          import the latest backup into a disposable recovery project
- *          (prix6-recovery-test) and verify that critical documents exist.
- *          This proves the backup is not just present but actually restorable.
- *
+ * [Intent] Every Sunday at 04:00 UTC (2 hours after the daily backup) start the restore drill:
+ *          import the latest backup into the disposable recovery project (prix6-recovery-test).
+ *          cleanupRecoveryProject verifies it and empties the project. Proves the backup is not
+ *          just present but restorable.
  * [Inbound Trigger] Cloud Scheduler cron: "0 4 * * 0" (04:00 UTC Sundays).
- *
- * [Downstream Impact]
- *   - Reads backup_status/latest to find the latest backup GCS path.
- *   - Imports into prix6-recovery-test Firestore (temporary).
- *   - Checks system_status/heartbeat exists AND users collection has data.
- *   - Deletes all data in recovery project after verification.
- *   - Writes smoke test result to backup_status/latest.
+ * [Downstream Impact] Starts an import (or a pre-clean) LRO in the recovery project; writes
+ *          recoveryDrill state, or a FAILED smoke result (status, history, error_logs) when the drill
+ *          cannot start. Returns in seconds (BUG-RECOVERY-DRILL-001: it used to wait on the import
+ *          and hit 540 s).
  */
 exports.runRecoveryTest = onSchedule(
   {
     schedule: "0 4 * * 0",
     timeZone: "UTC",
     region: REGION,
-    // firebase-functions 7.3.0 enforces a HARD 540s cap on scheduled (event-handling) functions
-    // — 900s fails deploy analysis. The full run (import+verify+cleanup) measured 544s, so
-    // cleanup is split into its own scheduled function (cleanupRecoveryProject, 05:00 Sun);
-    // import+verify alone measured ~370-400s and fits 540 with margin.
     timeoutSeconds: 540,
-    // @FIX (v3.1.5): Bumped from 512MiB to 1024MiB after the 2026-03-22 OOMs.
-    // @FIX (v3.12.2, BUG-SMOKE-001): Bumped again to 2GiB. The 2026-07-26 04:08 run died at
-    //   ~800MB heap ("FATAL: JavaScript heap out of memory", signal 6) INSIDE the 1GiB limit —
-    //   the real hog was deleteCollection downloading full document contents (replay_chunks docs
-    //   are ~1MB each; limit(500).get() = ~500MB per batch). Root fix is the refs-only
-    //   recursiveDelete in deleteAllCollections; 2GiB is headroom so backup growth never silently
-    //   kills the test again. Success status is now also written BEFORE cleanup.
-    memory: "2GiB",
+    // v3.26.6: no import wait and no delete in this function any more (2GiB was for the old
+    // client-side delete, BUG-SMOKE-001).
+    memory: "512MiB",
     retryCount: 0,
   },
   async () => {
     const db = getFirestore();
     const correlationId = generateCorrelationId("smoke");
-    const startedAt = Timestamp.now();
-
     try {
-      // GUID: BACKUP_FUNCTIONS-021-v03
-      // [Intent] Read the last successful backup path from the status doc.
-      //          If no backup has ever run, the smoke test cannot proceed —
-      //          fail loudly so ops investigates.
-      // [Inbound Trigger] runRecoveryTest handler entry.
-      // [Downstream Impact] Determines the inputUriPrefix for the Firestore
-      //                     import operation into the recovery project.
-      const statusSnap = await db
-        .collection(STATUS_COLLECTION)
-        .doc(STATUS_DOC)
-        .get();
-
-      if (!statusSnap.exists || !statusSnap.data().lastBackupPath) {
-        throw new Error("No backup path found in backup_status/latest");
-      }
-
-      const backupPath = statusSnap.data().lastBackupPath;
-
-      // @SECURITY_FIX (Wave 10): Validate backup path before use as GCS import URI.
-      // backupPath originates from Firestore (backup_status/latest.lastBackupPath).
-      // If tampered, an attacker with write access to that document could redirect
-      // the import to an arbitrary GCS path. Validate it starts with the expected
-      // bucket prefix to prevent SSRF-style GCS path injection.
-      const EXPECTED_PATH_PREFIX = `gs://${BUCKET}/`;
-      if (typeof backupPath !== "string" || !backupPath.startsWith(EXPECTED_PATH_PREFIX)) {
-        throw new Error(
-          `Invalid backup path: expected prefix '${EXPECTED_PATH_PREFIX}', got '${String(backupPath).substring(0, 60)}'`
-        );
-      }
-
-      const firestoreExportPath = `${backupPath}/firestore`;
-
-      // GUID: BACKUP_FUNCTIONS-022-v04
-      // [Intent] Import the Firestore export into the recovery project's
-      //          (default) database using FirestoreAdminClient (not the data client).
-      //          importDocuments() and databasePath() are admin V1 methods only.
-      // [Inbound Trigger] Backup path successfully retrieved from status doc.
-      // [Downstream Impact] Recovery project Firestore now contains a copy of
-      //                     production data. Must be cleaned up after verification.
-      const recoveryAdmin = new FirestoreAdminClient({
-        projectId: RECOVERY_PROJECT,
-      });
-
-      const [importOp] = await recoveryAdmin.importDocuments({
-        name: recoveryAdmin.databasePath(RECOVERY_PROJECT, "(default)"),
-        inputUriPrefix: firestoreExportPath,
-        collectionIds: [], // all collections
-      });
-
-      await importOp.promise();
-
-      // GUID: BACKUP_FUNCTIONS-023-v04
-      // [Intent] Verify that the restored data contains critical documents using the
-      //          regular Firestore data client (not the admin client — data reads use
-      //          collection/doc/get which are data client methods only).
-      //          1. system_status/heartbeat — proves system config survived.
-      //          2. users collection has at least one doc — proves user data survived.
-      //          Both checks failing = the backup is empty or corrupt.
-      // [Inbound Trigger] Import LRO completed successfully.
-      // [Downstream Impact] If both checks fail, throws an error that marks the
-      //                     smoke test as FAILED in the status doc.
-      const recoveryDb = new FirestoreDataClient({ projectId: RECOVERY_PROJECT });
-
-      const heartbeatDoc = await recoveryDb
-        .collection("system_status")
-        .doc("heartbeat")
-        .get();
-
-      const usersSnapshot = await recoveryDb
-        .collection("users")
-        .limit(1)
-        .get();
-
-      const heartbeatExists = heartbeatDoc.exists;
-      const usersHaveData = !usersSnapshot.empty;
-
-      if (!heartbeatExists && !usersHaveData) {
-        throw new Error(
-          "Smoke test failed: neither system_status/heartbeat nor users data found"
-        );
-      }
-
-      // GUID: BACKUP_FUNCTIONS-023A-v02
-      // @BUGFIX HEALTH-ERRORS-001 (v02): verification-errored catch now writes error_logs (PX-7003).
-      // [Intent] Verify Auth backup file exists and contains user records.
-      //          Auth data is critical for account recovery — if backup exists
-      //          but Auth JSON is missing, the backup is incomplete.
-      // [Inbound Trigger] Firestore verification passed.
-      // [Downstream Impact] Warns if Auth backup missing but doesn't fail smoke test
-      //                     (maintains backward compatibility with old backups).
-      let authFileExists = false;
-      let authUserCount = 0;
-      try {
-        const storage = new Storage();
-        const bucket = storage.bucket(BUCKET);
-        const authFilePath = `${backupPath.replace('gs://' + BUCKET + '/', '')}/auth/users.json`;
-        const authFile = bucket.file(authFilePath);
-        const [exists] = await authFile.exists();
-
-        if (exists) {
-          authFileExists = true;
-          const [contents] = await authFile.download();
-          const authData = JSON.parse(contents.toString());
-          authUserCount = Array.isArray(authData) ? authData.length : 0;
-          console.log(`Auth backup verified: ${authUserCount} users`);
-        } else {
-          console.warn('Auth backup file not found (may be old backup format)');
-        }
-      } catch (authError) {
-        console.warn('Auth verification failed (non-critical):', authError.message);
-        // @BUGFIX HEALTH-ERRORS-001: the verification step itself errored (download/parse
-        // failure) — the smoke test cannot vouch for the Auth backup. Non-fatal, but the
-        // failure must land in error_logs. NOTE: the benign exists=false path above (old
-        // backup format) does NOT log — this is the catch path only.
-        await writeErrorLog(db, {
-          code: ERROR_CODES.BACKUP_AUTH_EXPORT_FAILED.code,
-          message: `Smoke test Auth backup verification errored (non-fatal): ${authError.message || String(authError)}`,
-          correlationId,
-          context: { source: "functions/runRecoveryTest", phase: "auth-verification" },
-        });
-      }
-
-      // GUID: BACKUP_FUNCTIONS-023B-v02
-      // @BUGFIX HEALTH-ERRORS-001 (v02): verification-errored catch now writes error_logs (PX-7010).
-      // [Intent] Verify Storage backup exists and contains files.
-      //          Storage files are user-generated content (profile photos) that
-      //          cannot be regenerated — critical for complete recovery.
-      // [Inbound Trigger] Firestore and Auth verification completed.
-      // [Downstream Impact] Warns if Storage backup missing but doesn't fail smoke test
-      //                     (Storage backup is new feature, old backups won't have it).
-      let storageFileCount = 0;
-      let storageTotalBytes = 0;
-      try {
-        const storage = new Storage();
-        const bucket = storage.bucket(BUCKET);
-        const storagePrefix = `${backupPath.replace('gs://' + BUCKET + '/', '')}/storage/`;
-        const [storageFiles] = await bucket.getFiles({ prefix: storagePrefix });
-
-        storageFileCount = storageFiles.length;
-        for (const file of storageFiles) {
-          storageTotalBytes += Number(file.metadata.size) || 0;
-        }
-
-        if (storageFileCount > 0) {
-          console.log(`Storage backup verified: ${storageFileCount} files, ${(storageTotalBytes / 1024 / 1024).toFixed(2)} MB`);
-        } else {
-          console.log('Storage backup is empty (no files uploaded yet)');
-        }
-      } catch (storageError) {
-        console.warn('Storage verification failed (non-critical):', storageError.message);
-        // @BUGFIX HEALTH-ERRORS-001: verification step errored — smoke test cannot vouch
-        // for the Storage backup. Non-fatal, but lands in error_logs (empty prefix above
-        // is benign and does NOT log).
-        await writeErrorLog(db, {
-          code: ERROR_CODES.BACKUP_STORAGE_BACKUP_FAILED.code,
-          message: `Smoke test Storage backup verification errored (non-fatal): ${storageError.message || String(storageError)}`,
-          correlationId,
-          context: { source: "functions/runRecoveryTest", phase: "storage-verification" },
-        });
-      }
-
-      // GUID: BACKUP_FUNCTIONS-025-v05
-      // @FIX (v3.12.2, BUG-SMOKE-001): SUCCESS is recorded BEFORE recovery-project cleanup.
-      //   Cleanup is non-fatal by design, but it previously ran first — so when it OOM'd the
-      //   whole process (2026-07-26), a PASSED verification left no trace at all and
-      //   backup_status stayed frozen at 2026-03-22. Verification result now survives any
-      //   cleanup crash.
-      // [Intent] Write smoke test success to backup_status/latest so the
-      //          admin dashboard Smoke Test card shows a green badge.
-      //          Includes verification results for Firestore, Auth, and Storage.
-      // [Inbound Trigger] All smoke test steps completed successfully.
-      // [Downstream Impact] BackupHealthDashboard reads this via useDoc.
-      await writeStatus(db, {
-        lastSmokeTestTimestamp: Timestamp.now(),
-        lastSmokeTestStatus: "SUCCESS",
-        lastSmokeTestError: null,
-        smokeTestCorrelationId: correlationId,
-        lastSmokeTestVerification: {
-          heartbeatExists,
-          usersHaveData,
-          authFileExists,
-          authUserCount,
-          storageFileCount,
-          storageTotalBytes,
-        },
-      });
-
-      // GUID: BACKUP_FUNCTIONS-060-v03
-      // [Intent] Write smoke test history entry so admins can see all past
-      //          smoke test runs alongside backups in the history table.
-      // [Inbound Trigger] Smoke test completed successfully.
-      // [Downstream Impact] Visible in admin dashboard backup history table.
-      await db.collection(HISTORY_COLLECTION).doc(correlationId).set({
-        timestamp: Timestamp.now(),
-        type: "smoke_test",
-        status: "SUCCESS",
-        path: backupPath,
-        sizeBytes: 0,
+      const res = await startRecoveryDrill(db, { trigger: "scheduled", correlationId });
+      console.log(JSON.stringify({
+        severity: res.started ? "INFO" : "WARNING",
+        message: res.started ? (res.preclean ? "RECOVERY_DRILL_PRECLEAN_STARTED" : "RECOVERY_DRILL_STARTED") : "RECOVERY_DRILL_NOT_STARTED",
         correlationId,
-        trigger: "scheduled",
-        startedAt,
-        completedAt: Timestamp.now(),
-      });
-
-      console.log(
-        JSON.stringify({
-          severity: "INFO",
-          message: "SMOKE_TEST_COMPLETE",
-          correlationId,
-          heartbeatExists,
-          usersHaveData,
-          backupPath,
-          timestamp: new Date().toISOString(),
-        })
-      );
-
-      // GUID: BACKUP_FUNCTIONS-024-v05
-      // [Intent] Cleanup moved OUT of this scheduled function (fb-functions 7.3.0 caps scheduled
-      //          timeouts at 540s and the combined run measured 544s). cleanupRecoveryProject
-      //          (05:00 Sun) empties the recovery project; the next import overwrites same-id
-      //          docs anyway, so a missed cleanup is storage cost, not correctness.
-    } catch (err) {
-      // GUID: BACKUP_FUNCTIONS-026-v03
-      // [Intent] Record smoke test failure in backup_status/latest so the
-      //          admin dashboard shows a red badge with the error.
-      // [Inbound Trigger] Any exception during import, verification, or cleanup.
-      // [Downstream Impact] Dashboard shows failure. Re-throw marks invocation
-      //                     as failed in Cloud Functions console.
-      // @SECURITY_FIX (Wave 10): Log err.message only (not full error object).
-      console.error(JSON.stringify({
-        severity: "ERROR",
-        message: "RECOVERY_TEST_FAILED",
-        correlationId,
-        error: err.message || String(err),
-        timestamp: new Date().toISOString(),
+        ...(res.started ? { operation: res.operation || null } : { error: res.error }),
       }));
-
-      await writeStatus(db, {
-        lastSmokeTestTimestamp: Timestamp.now(),
-        lastSmokeTestStatus: "FAILED",
-        lastSmokeTestError: err.message || String(err),
-        smokeTestCorrelationId: correlationId,
-      });
-
-      // Aaron's rule (2026-07-26): health failures ALWAYS land in error_logs (BUG-SMOKE-001
-      // was invisible for 4 months because failures only touched backup_status).
-      await writeErrorLog(db, {
-        // GR#7: registry-sourced (was a hardcoded "PX-7004" literal — same code, now from the mirror)
-        code: ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code,
-        message: `Backup smoke test FAILED (scheduled): ${err.message || String(err)}`,
-        correlationId,
-        context: { source: "functions/runRecoveryTest", trigger: "scheduled" },
-      });
-
-      // GUID: BACKUP_FUNCTIONS-061-v03
-      // [Intent] Write smoke test failure history entry for audit trail.
-      // [Inbound Trigger] Smoke test failed (error caught above).
-      // [Downstream Impact] Visible in admin dashboard history table as red badge.
-      await db.collection(HISTORY_COLLECTION).doc(correlationId).set({
-        timestamp: Timestamp.now(),
-        type: "smoke_test",
-        status: "FAILED",
-        path: null,
-        sizeBytes: 0,
-        correlationId,
-        trigger: "scheduled",
-        startedAt,
-        completedAt: Timestamp.now(),
-        error: err.message || String(err),
-      });
-
+    } catch (err) {
+      // GUID: BACKUP_FUNCTIONS-026-v04
+      // [Intent] An unexpected crash (Firestore unavailable, a bug) still lands as a FAILED smoke
+      //          result in status, history and error_logs before the invocation is marked failed.
+      try {
+        await recordSmokeResult(
+          db,
+          { correlationId, trigger: "scheduled", drillStartedAt: Timestamp.now(), backupPath: null },
+          { ok: false, error: `restore drill start crashed: ${errText(err)}` }
+        );
+      } catch (recordErr) {
+        console.error(JSON.stringify({ severity: "ERROR", message: "RECOVERY_TEST_RECORD_FAILED", correlationId, error: errText(recordErr) }));
+      }
       throw err;
     }
   }
 );
 
-// ── manualSmokeTest ──────────────────────────────────────────
-// GUID: BACKUP_FUNCTIONS-040-v03
+// GUID: BACKUP_FUNCTIONS-033-v02
+// @FIX (v3.26.6, BUG-RECOVERY-DRILL-001): now the drill driver, every 10 minutes, every day.
 /**
- * manualSmokeTest — Callable Cloud Function (2nd-gen, Cloud Run)
+ * cleanupRecoveryProject — every 10 minutes (idle runs read one document and return).
  *
- * [Intent] On-demand version of runRecoveryTest, triggered by the admin
- *          dashboard "Run Now" button on the Smoke Test card. Identical
- *          logic to the scheduled version but wrapped in onCall with
- *          auth + admin checks.
- *
- * [Inbound Trigger] Admin clicks "Run Now" on Smoke Test card.
- *
- * [Downstream Impact] Same as runRecoveryTest: imports backup into
- *                     recovery project, verifies, cleans up, writes result
- *                     to backup_status/latest.
- */
-// GUID: BACKUP_FUNCTIONS-033-v01
-/**
- * cleanupRecoveryProject — Sundays 05:00 UTC (one hour after runRecoveryTest).
- *
- * [Intent] Empty the recovery project after the weekly smoke test. Split from runRecoveryTest
- *          because firebase-functions 7.3.0 caps scheduled timeouts at 540s and the combined
- *          import+verify+cleanup run measured 544s (BUG-SMOKE-001 follow-up, 2026-07-26).
- * [Inbound Trigger] Cloud Scheduler cron 0 5 * * 0.
- * [Downstream Impact] Recovery project emptied via refs-only recursiveDelete. Writes
- *          lastRecoveryCleanup* status fields (GR#17) and — per the GR#17 amendment — a
- *          registry error to error_logs on failure.
+ * [Intent] Move the restore drill on one step per run: verify a finished import and record the smoke
+ *          result, start the server-side bulk delete, check the project is empty when it finishes and
+ *          record the cleanup result, retry a failed cleanup, and fail any phase that outlives its
+ *          limit (recovery-drill-state.js LIMITS). Runs every day so a manual drill, or a retry due
+ *          after Sunday morning, is finished within minutes instead of waiting a week.
+ * [Inbound Trigger] Cloud Scheduler cron "*\/10 * * * *". The export name is kept (renaming would
+ *          delete and recreate the function and its scheduler job).
+ * [Downstream Impact] See advanceRecoveryDrill. A crash writes error_logs (PX-7006) and rethrows; the
+ *          state is untouched, so the next run retries the same step.
  */
 exports.cleanupRecoveryProject = onSchedule(
   {
-    schedule: "0 5 * * 0",
+    schedule: "*/10 * * * *",
     timeZone: "UTC",
     region: REGION,
     timeoutSeconds: 540,
-    memory: "1GiB",
+    memory: "512MiB",
     retryCount: 0,
   },
   async () => {
     const db = getFirestore();
-    const correlationId = generateCorrelationId("rcln");
+    const correlationId = generateCorrelationId("rdrv");
     try {
-      const recoveryDb = new FirestoreDataClient({ projectId: RECOVERY_PROJECT });
-      await deleteAllCollections(recoveryDb);
-      await writeStatus(db, {
-        lastRecoveryCleanupTimestamp: Timestamp.now(),
-        lastRecoveryCleanupStatus: "SUCCESS",
-        lastRecoveryCleanupError: null,
-        recoveryCleanupCorrelationId: correlationId,
-      });
-      console.log(JSON.stringify({ severity: "INFO", message: "RECOVERY_CLEANUP_COMPLETE", correlationId }));
+      const step = await advanceRecoveryDrill(db);
+      if (step.action !== "none") {
+        console.log(JSON.stringify({ severity: "INFO", message: "RECOVERY_DRILL_STEP", correlationId, action: step.action, reason: step.reason }));
+      }
     } catch (err) {
-      console.error(JSON.stringify({ severity: "ERROR", message: "RECOVERY_CLEANUP_FAILED", correlationId, error: err.message || String(err) }));
-      await writeStatus(db, {
-        lastRecoveryCleanupTimestamp: Timestamp.now(),
-        lastRecoveryCleanupStatus: "FAILED",
-        lastRecoveryCleanupError: err.message || String(err),
-        recoveryCleanupCorrelationId: correlationId,
-      });
+      console.error(JSON.stringify({ severity: "ERROR", message: "RECOVERY_DRILL_STEP_FAILED", correlationId, error: errText(err) }));
       await writeErrorLog(db, {
         code: ERROR_CODES.BACKUP_CLEANUP_FAILED.code,
-        message: `Recovery-project cleanup FAILED: ${err.message || String(err)}`,
+        message: `Recovery drill step crashed: ${errText(err)}`,
         correlationId,
         context: { source: "functions/cleanupRecoveryProject", trigger: "scheduled" },
       });
@@ -1271,14 +1751,26 @@ exports.cleanupRecoveryProject = onSchedule(
   }
 );
 
+// ── manualSmokeTest ──────────────────────────────────────────
+// GUID: BACKUP_FUNCTIONS-040-v04
+/**
+ * manualSmokeTest — Callable Cloud Function (2nd-gen, Cloud Run)
+ *
+ * [Intent] On-demand restore drill, triggered by the admin dashboard "Run Now" button on the Smoke
+ *          Test card. Starts the drill like runRecoveryTest, then drives it inline until it is idle
+ *          again or MANUAL_DRIVE_MS has passed; the every-10-minute driver finishes anything left.
+ *          A failing step inside the loop is retried, not reported as a failed drill.
+ * [Inbound Trigger] Admin clicks "Run Now" on the Smoke Test card.
+ * [Downstream Impact] Same writes as the scheduled drill. Returns the smoke result when it is known.
+ *          The dashboard's callable timeout is 540 s, shorter than an import, so the card's live
+ *          status (useDoc) is where the admin sees the result (UX-SMOKE-MANUAL-001).
+ */
 exports.manualSmokeTest = onCall(
   {
     region: REGION,
-    timeoutSeconds: 900,
-    // @FIX (v3.12.2, BUG-SMOKE-001): was 512MiB — this function NEVER received the v3.1.5 bump,
-    // so Aaron's manual trigger on 2026-07-25/26 OOM'd at 516MiB ("Memory limit of 512 MiB
-    // exceeded") with no status write. Same 2GiB + refs-only cleanup as runRecoveryTest.
-    memory: "2GiB",
+    timeoutSeconds: 1800,
+    // v3.26.6: 2GiB was for the old client-side delete (BUG-SMOKE-001); the drill now only polls.
+    memory: "512MiB",
   },
   async (request) => {
     if (!request.auth) {
@@ -1293,147 +1785,57 @@ exports.manualSmokeTest = onCall(
     }
 
     const correlationId = generateCorrelationId("smoke");
-    const startedAt = Timestamp.now();
+    const errorCode = ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code;
 
+    let res;
     try {
-      const statusSnap = await db
-        .collection(STATUS_COLLECTION)
-        .doc(STATUS_DOC)
-        .get();
-
-      if (!statusSnap.exists || !statusSnap.data().lastBackupPath) {
-        throw new Error("No backup path found in backup_status/latest");
-      }
-
-      const backupPath = statusSnap.data().lastBackupPath;
-
-      // @SECURITY_FIX (Wave 10): Validate backup path before use as GCS import URI.
-      // Matches the same guard in runRecoveryTest — see BACKUP_FUNCTIONS-022-v04 comment.
-      const EXPECTED_PATH_PREFIX = `gs://${BUCKET}/`;
-      if (typeof backupPath !== "string" || !backupPath.startsWith(EXPECTED_PATH_PREFIX)) {
-        throw new Error(
-          `Invalid backup path: expected prefix '${EXPECTED_PATH_PREFIX}', got '${String(backupPath).substring(0, 60)}'`
-        );
-      }
-
-      const firestoreExportPath = `${backupPath}/firestore`;
-
-      const recoveryAdmin = new FirestoreAdminClient({
-        projectId: RECOVERY_PROJECT,
-      });
-
-      const [importOp] = await recoveryAdmin.importDocuments({
-        name: recoveryAdmin.databasePath(RECOVERY_PROJECT, "(default)"),
-        inputUriPrefix: firestoreExportPath,
-        collectionIds: [],
-      });
-
-      await importOp.promise();
-
-      const recoveryDb = new FirestoreDataClient({ projectId: RECOVERY_PROJECT });
-
-      const heartbeatDoc = await recoveryDb
-        .collection("system_status")
-        .doc("heartbeat")
-        .get();
-
-      const usersSnapshot = await recoveryDb
-        .collection("users")
-        .limit(1)
-        .get();
-
-      const heartbeatExists = heartbeatDoc.exists;
-      const usersHaveData = !usersSnapshot.empty;
-
-      if (!heartbeatExists && !usersHaveData) {
-        throw new Error(
-          "Smoke test failed: neither system_status/heartbeat nor users data found"
-        );
-      }
-
-      // @FIX (v3.12.2, BUG-SMOKE-001): status/history recorded BEFORE cleanup (see
-      // runRecoveryTest BACKUP_FUNCTIONS-025-v05) — a cleanup crash must not erase the result.
-      await writeStatus(db, {
-        lastSmokeTestTimestamp: Timestamp.now(),
-        lastSmokeTestStatus: "SUCCESS",
-        lastSmokeTestError: null,
-        smokeTestCorrelationId: correlationId,
-      });
-
-      await db.collection(HISTORY_COLLECTION).doc(correlationId).set({
-        timestamp: Timestamp.now(),
-        type: "smoke_test",
-        status: "SUCCESS",
-        path: backupPath,
-        sizeBytes: 0,
-        correlationId,
-        trigger: "manual",
-        startedAt,
-        completedAt: Timestamp.now(),
-      });
-
-      console.log(
-        JSON.stringify({
-          severity: "INFO",
-          message: "MANUAL_SMOKE_TEST_COMPLETE",
-          correlationId,
-          heartbeatExists,
-          usersHaveData,
-          backupPath,
-          timestamp: new Date().toISOString(),
-        })
-      );
-
-      // Cleanup last — a cleanup crash must not erase the recorded result (BUG-SMOKE-001).
-      await deleteAllCollections(recoveryDb);
-
-      return { success: true, correlationId };
+      res = await startRecoveryDrill(db, { trigger: "manual", correlationId });
     } catch (err) {
-      // @SECURITY_FIX (Wave 10): Log err.message only (not full error object).
-      console.error(JSON.stringify({
-        severity: "ERROR",
-        message: "MANUAL_SMOKE_TEST_FAILED",
-        correlationId,
-        error: err.message || String(err),
-        timestamp: new Date().toISOString(),
-      }));
+      try {
+        await recordSmokeResult(
+          db,
+          { correlationId, trigger: "manual", drillStartedAt: Timestamp.now(), backupPath: null },
+          { ok: false, error: `restore drill start crashed: ${errText(err)}` }
+        );
+      } catch (recordErr) {
+        console.error(JSON.stringify({ severity: "ERROR", message: "MANUAL_SMOKE_TEST_RECORD_FAILED", correlationId, error: errText(recordErr) }));
+      }
+      return { success: false, error: errText(err), correlationId, errorCode };
+    }
+    if (!res.started) return { success: false, error: res.error, correlationId, errorCode };
 
-      await writeStatus(db, {
-        lastSmokeTestTimestamp: Timestamp.now(),
-        lastSmokeTestStatus: "FAILED",
-        lastSmokeTestError: err.message || String(err),
-        smokeTestCorrelationId: correlationId,
-      });
+    // Drive the drill inline. A failing step is logged and retried on the next pass (the state is
+    // untouched by a crashed step), never turned into a FAILED result for a drill that may be fine.
+    const deadline = Date.now() + MANUAL_DRIVE_MS;
+    let result = null;
+    let stepErrors = 0;
+    while (Date.now() < deadline) {
+      await sleep(MANUAL_POLL_MS);
+      try {
+        await advanceRecoveryDrill(db);
+        const { data, drill } = await readDrillState(db);
+        if (result === null && data.smokeTestCorrelationId === correlationId &&
+            (data.lastSmokeTestStatus === "SUCCESS" || data.lastSmokeTestStatus === "FAILED")) {
+          result = { ok: data.lastSmokeTestStatus === "SUCCESS", error: data.lastSmokeTestError || null };
+        }
+        if (drillPhaseOf(drill) === DRILL_PHASES.IDLE || !drill || drill.correlationId !== correlationId) break;
+        stepErrors = 0;
+      } catch (err) {
+        stepErrors++;
+        console.warn(JSON.stringify({ severity: "WARNING", message: "MANUAL_SMOKE_TEST_STEP_FAILED", correlationId, error: errText(err), stepErrors }));
+        if (stepErrors >= MANUAL_MAX_STEP_ERRORS) break;
+      }
+    }
 
-      // Aaron's rule (2026-07-26): health failures ALWAYS land in error_logs.
-      await writeErrorLog(db, {
-        // GR#7: registry-sourced (was a hardcoded "PX-7004" literal — same code, now from the mirror)
-        code: ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code,
-        message: `Backup smoke test FAILED (manual): ${err.message || String(err)}`,
-        correlationId,
-        context: { source: "functions/manualSmokeTest", trigger: "manual" },
-      });
-
-      await db.collection(HISTORY_COLLECTION).doc(correlationId).set({
-        timestamp: Timestamp.now(),
-        type: "smoke_test",
-        status: "FAILED",
-        path: null,
-        sizeBytes: 0,
-        correlationId,
-        trigger: "manual",
-        startedAt,
-        completedAt: Timestamp.now(),
-        error: err.message || String(err),
-      });
-
+    if (result === null) {
       return {
         success: false,
-        error: err.message || String(err),
+        error: "The restore drill is still running; the scheduled driver finishes it within minutes and the result will appear on the Smoke Test card.",
         correlationId,
-        errorCode: ERROR_CODES.BACKUP_SMOKE_TEST_FAILED.code,
+        errorCode,
       };
     }
+    return result.ok ? { success: true, correlationId } : { success: false, error: result.error, correlationId, errorCode };
   }
 );
 
@@ -1721,60 +2123,18 @@ exports.expireStaleLogons = onSchedule(
 
 // ── Cleanup helpers ────────────────────────────────────────────
 
-// GUID: BACKUP_FUNCTIONS-030-v04
-// @BUGFIX HEALTH-ERRORS-001 (v04): the internal swallow now writes a registry-shaped error_logs
-//   entry (PX-7006) to the MAIN project — a cleanup failure previously left no trace and let
-//   cleanupRecoveryProject report SUCCESS. Still non-fatal by design.
-/**
- * deleteAllCollections
- *
- * [Intent] Enumerate all top-level collections in the recovery Firestore and
- *          delete every document in each. This ensures the recovery project
- *          is clean for the next smoke test run.
- * [Inbound Trigger] Called by runRecoveryTest after smoke test verification.
- * [Downstream Impact] Recovery project Firestore is emptied. Errors are
- *                     caught and logged — cleanup failure does NOT fail the
- *                     smoke test because the primary goal (verification) has
- *                     already succeeded.
- *
- * @param {FirestoreClient} firestoreClient - @google-cloud/firestore client
- *                                            pointed at the recovery project.
- */
-async function deleteAllCollections(firestoreClient) {
-  try {
-    const collections = await firestoreClient.listCollections();
-    for (const collRef of collections) {
-      // @FIX (v3.12.2, BUG-SMOKE-001): recursiveDelete streams document REFS via BulkWriter
-      // and never materialises field data. The old deleteCollection paged with
-      // limit(500).get(), which DOWNLOADS full document contents — on the imported
-      // replay_chunks collection (~1MB/doc) that meant ~500MB per batch and killed the
-      // process with a heap OOM before any status write (2026-07-26 04:08 incident).
-      // Bonus: recursiveDelete also clears subcollections the old loop never touched.
-      await firestoreClient.recursiveDelete(collRef);
-    }
-  } catch (err) {
-    // [AUDIT_NOTE: Non-fatal by design. If cleanup fails, the next smoke test
-    //  import will overwrite existing data anyway. Failing here would mask a
-    //  successful verification result.]
-    console.warn("Cleanup warning:", err.message);
-    // @BUGFIX HEALTH-ERRORS-001: this swallow previously meant cleanupRecoveryProject
-    // reported SUCCESS even when deletion failed — no trace anywhere. Still non-fatal,
-    // but the failure now lands in error_logs on the MAIN project (getFirestore() —
-    // NOT firestoreClient, which points at the recovery project).
-    await writeErrorLog(getFirestore(), {
-      code: ERROR_CODES.BACKUP_CLEANUP_FAILED.code,
-      message: `Recovery-project collection cleanup FAILED (non-fatal): ${err.message || String(err)}`,
-      correlationId: generateCorrelationId("rcln"),
-      context: { source: "functions/deleteAllCollections" },
-    });
-  }
-}
+// GUID: BACKUP_FUNCTIONS-030-v05
+// @REMOVED (v3.26.6, BUG-RECOVERY-DRILL-001): deleteAllCollections deleted. Its client-side
+//   recursiveDelete ran inside the 540 s scheduled function and was killed at the cap on 2026-11-29
+//   with 38,635 docs left in prix6-recovery-test (the catch never ran, so nothing was logged). The
+//   recovery project is now emptied by a server-side bulk delete (startRecoveryCleanup).
+//   Dead-code audit per GR#18: its only callers were cleanupRecoveryProject and manualSmokeTest.
 
 // GUID: BACKUP_FUNCTIONS-031-v04
 // @REMOVED (v3.12.2, BUG-SMOKE-001): deleteCollection deleted. Its limit(500).get() paging
 //   downloaded FULL document contents per batch (~500MB on imported replay_chunks) and caused
 //   the 2026-07-26 heap OOM that silently killed the smoke test. Sole caller
-//   deleteAllCollections now uses firestoreClient.recursiveDelete (refs-only BulkWriter).
+//   deleteAllCollections then used firestoreClient.recursiveDelete (itself removed in v3.26.6, see 030).
 //   Dead-code audit per Golden Rule #18 — no other callers existed.
 
 // ── Admin Hot Link Token Cleanup ───────────────────────────────

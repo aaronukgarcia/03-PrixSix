@@ -204,14 +204,25 @@
 ---
 ## Module 8: Backup & Recovery
 
-**Files:** `functions/index.js`, `admin/_components/BackupHealthDashboard.tsx`
-**Collections:** All collections (exported), `backup_health` (W)
+**Files:** `functions/index.js`, `functions/recovery-drill-state.js`, `admin/_components/BackupHealthDashboard.tsx`
+**Collections:** All collections (exported), `backup_health` (W), `backup_status/latest` (W, incl. `recoveryDrill` state), `backup_history` (W)
 **Purpose:** Automated daily Firestore + Auth backup to Google Cloud Storage with integrity verification and dead man's switch monitoring.
 
 **Schedule:**
 - Daily 02:00 UTC: Firestore export + Auth user JSON to GCS bucket
 - 7-day Object Retention Lock (irreversible — objects cannot be deleted during retention)
-- Sunday smoke test: import backup to recovery project, verify document counts, delete
+- Sunday restore drill (v3.26.6, BUG-RECOVERY-DRILL-001). `runRecoveryTest` (04:00) first proves `prix6-recovery-test` is empty, emptying it first if not (pre-clean). It then starts the import and returns. `cleanupRecoveryProject` runs every 10 minutes every day and does the rest:
+  - verifies the finished import and records the smoke result;
+  - starts a server-side Firestore bulk delete;
+  - once the delete finishes, proves the project empty with `listCollections` before recording the cleanup as SUCCESS, and retries otherwise (3 attempts).
+
+  The state machine lives in `backup_status/latest.recoveryDrill`: phases idle / import / cleanup, with compare-and-set transitions; the logic is in `recovery-drill-state.js`.
+
+  A bulk delete skips documents written after it starts, so it is never started while an import may still be writing. It waits for a cancelled import to stop, and waits an hour after an import request that errored. No step waits on an import or a delete, so the 540 s scheduled-function cap no longer applies.
+
+  A phase older than 3 h fails loudly (PX-7004 / PX-7006). A new import is refused while the previous cleanup is unfinished. `manualSmokeTest` (admin "Run Now") starts the drill and drives it inline for up to 25 min.
+
+  Tests: `functions/test` (`npm test` in `functions/`).
 
 **Dead Man's Switch:** MQL (Monitoring Query Language) alert fires if no `BACKUP_HEARTBEAT` log entry appears within 25 hours.
 

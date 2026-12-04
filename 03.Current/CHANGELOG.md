@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.26.6 — 2026-12-04 (Cloud Functions)
+
+### The weekly restore drill no longer runs out of time, and it empties the recovery project every week (BUG-RECOVERY-DRILL-001)
+
+Every Sunday the backup system proves the latest backup can be restored: it imports it into a separate recovery project (`prix6-recovery-test`), checks the data arrived, then empties that project. Players see no change.
+
+- **What went wrong on 29 November.** The backup has grown to about 38,600 documents, 31,000 of them WhatsApp status log entries. The import now takes about 10 minutes, but scheduled functions are cut off at 9 minutes. The clean-up at 05:00 was cut off too, partway through deleting. Because it was killed rather than failing, it never wrote its error. The admin dashboard still showed both steps as successful from the week before, and a copy of production data stayed in the recovery project. That copy includes login records and email verification tokens.
+- **Nothing in the drill waits any more.** The 04:00 run starts the import and returns. A short check every 10 minutes does the rest; when no drill is running it reads one document and stops:
+  - once the import has finished, it checks the data and records the result;
+  - it then starts Firestore's own bulk delete, which runs inside Firestore and needs no function to stay alive;
+  - once the delete has finished, it checks that the recovery project really is empty before it records the clean-up as successful.
+- **Clean-up is only "successful" when the project is empty.** Firestore's bulk delete skips documents written after it starts. The delete is therefore never started while an import may still be writing:
+  - after a cancelled import, it waits for the import to stop;
+  - after an import request that errored, and so may still have gone through, it waits an hour first.
+
+  Anything still left after a delete is deleted again.
+- **Every drill starts on an empty project.** If the recovery project still holds data (for example, the copy left on 29 November), the drill deletes it and confirms the project is empty before importing. The check can then only pass on this week's backup.
+- **Failures are loud.** These are recorded as FAILED on the dashboard and in the error log:
+  - a failed import;
+  - a failed check;
+  - a step that runs too long (3 hours).
+
+  A bulk delete that won't start, fails, or leaves data behind is retried twice more before it gives up with an error. A brief read error while checking the restored data is retried on the next run, not reported as a failed backup.
+- **No second import over an unfinished clean-up.** If last week's clean-up never finished, the Sunday run refuses to import again and records why. Production data is never copied in on top of a copy that hasn't been deleted.
+- **Run Now (admin) still works on any day.** It starts the drill and follows it to the end, up to 25 minutes. The dashboard's live status shows the result.
+- **Smaller functions.** The drill functions drop from 2 GiB / 1 GiB to 512 MiB. The old in-function delete was the reason for the larger size.
+- **Tests:** `functions/test` has unit tests for the drill's decision logic and flow tests that run the real functions against in-memory fakes (`npm test` in `functions/`).
+
+Needs a functions deploy: `runRecoveryTest`, `cleanupRecoveryProject` and `manualSmokeTest` (the full `prix6-backup` codebase deploy for v3.26.5 covers them).
+
 ## v3.26.5 — 2026-12-03 (WhatsApp worker 2.2.9, Cloud Functions)
 
 ### WhatsApp worker wakes on demand instead of running through race weekends (COST-OPEX-MIN-001 step 3)

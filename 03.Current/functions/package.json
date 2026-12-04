@@ -10,7 +10,8 @@
   "scripts": {
     "lint": "echo \"No lint configured\"",
     "serve": "firebase emulators:start --only functions",
-    "deploy": "firebase deploy --only functions"
+    "deploy": "firebase deploy --only functions",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@azure/storage-blob": "^12.34.0",
