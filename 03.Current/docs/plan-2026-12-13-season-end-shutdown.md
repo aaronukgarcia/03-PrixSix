@@ -88,11 +88,12 @@ Assumed by default: archive export is 145109; the duplicate 145216 is deleted wi
 - 2026 purge: 62,583 Firestore docs deleted (deletion token 20261216-193434-93d285); recount shows 0 left; 3 season-end audit rows kept. Record in admin_configuration/season_end.purge2026.
 - Worker image 2.2.8 exported without Docker as an OCI image layout tar (every blob digest checked) and uploaded: gs://prix6-backups/archive-2026/prixsix-whatsapp-worker-2.2.8.oci.tar, 179,292,160 bytes, sha256 a66b047b7c65f381d463844162603fc283d83b3f6c0fc19b29247dea264b2505 (cost token 20261216-194648-355ebc).
 
-### Authorised by Aaron 16 Dec, not yet run (auto-mode classifier refused the deletion-gate token)
+### Authorised by Aaron 16 Dec, run 16 Dec ~20:00Z (deletion token 20261216-195718-285c63, minted by Aaron with --operator after the auto-mode classifier refused Claude's mint)
 
 - Delete 80 GCS export folders in gs://prix6-backups other than 2026-12-15T145109 (about 39.1 GB) and 60 offsite blobs in garcialtdstorage/prix6-offsite-backups other than prix6-2026-12-15T145109.zip.enc (about 2.1 GB).
 - Delete Azure registry prixsixacr (rg garcia).
 - Delete Artifact Registry repo us-central1 firebaseapphosting-images (one Firebase Studio image of 2025-12-07).
+- Verified after: gs://prix6-backups holds only 2026-12-15T145109/ (838,117,525 bytes, unchanged) and archive-2026/ (1.02 GB total, was 39.9 GB); the Azure container holds only prix6-2026-12-15T145109.zip.enc; prixsixacr gone; the live europe-west4 build image kept.
 
 ### Added to the 2027 restart checklist
 
